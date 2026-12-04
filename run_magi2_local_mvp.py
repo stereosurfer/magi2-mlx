@@ -875,6 +875,15 @@ def cmd_generate(args: argparse.Namespace) -> int:
     )
 
     prompt_str = getattr(args, "prompt", "")
+    prompt_file_str = getattr(args, "prompt_file", "")
+    save_te_str = getattr(args, "save_text_embeds", "")
+    if prompt_str and prompt_file_str:
+        raise ValueError("Specify at most one of --prompt or --prompt-file")
+    if prompt_file_str:
+        pf = Path(prompt_file_str)
+        if not pf.is_file():
+            raise FileNotFoundError(f"--prompt-file not found: {pf}")
+        prompt_str = pf.read_text(encoding="utf-8")
     neg_prompt_str = getattr(args, "negative_prompt", "") or DEFAULT_NEGATIVE_PROMPT
     text_enc_dir = getattr(args, "text_encoder_dir", "")
     i2v_latent_path = getattr(args, "i2v_latent", "")
@@ -910,7 +919,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     ) as wd:
         if prompt_str:
             if not text_enc_dir:
-                raise ValueError("--prompt requires --text-encoder-dir pointing to Qwen3.5 text_encoder weights")
+                raise ValueError("--prompt/--prompt-file requires --text-encoder-dir pointing to Qwen3.5 text_encoder weights")
             enc = Qwen35StreamingEncoder(text_enc_dir, window=2)
             try:
                 txt_cond = enc.encode(normalize_prompt(prompt_str)).astype(mx.float32)
@@ -918,6 +927,16 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 mx.eval(txt_cond, txt_uncond)
             finally:
                 enc.close()
+            if save_te_str:
+                save_te_path = Path(save_te_str)
+                save_te_path.parent.mkdir(parents=True, exist_ok=True)
+                mx.save_safetensors(
+                    str(save_te_path),
+                    {
+                        "text_embed_cond": txt_cond[None, :, :].astype(mx.bfloat16),
+                        "text_embed_uncond": txt_uncond[None, :, :].astype(mx.bfloat16),
+                    },
+                )
             mx.clear_cache()
         else:
             txt = _load_st_mx(TEXT_EMBEDS_PATH, keys=["text_embed_cond", "text_embed_uncond"])
@@ -1165,6 +1184,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     lat_v_np = np.array(lat_v.astype(mx.float32), copy=False)
     lat_a_np = np.array(lat_a.astype(mx.float32), copy=False)
     out_lat_path = Path(args.out_latents)
+    out_lat_path.parent.mkdir(parents=True, exist_ok=True)
     save_safetensors_np({"video_latent": lat_v_np, "audio_latent": lat_a_np}, str(out_lat_path))
 
     vm_max = max([raw_pressure_max[0]] + [r["vm_pressure"] for r in step_logs])
@@ -1218,6 +1238,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "step_logs": step_logs,
     }
     m_path = Path(args.out_metrics)
+    m_path.parent.mkdir(parents=True, exist_ok=True)
     m_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[generate] Saved latents -> {out_lat_path} & metrics -> {m_path} in {t_gen:.1f}s", flush=True)
     return 0 if summary["ok"] else 2
@@ -1256,6 +1277,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
             continue
         seen_idx.add(f_idx)
         p_path = OUTPUTS_DIR / f"{args.preview_prefix}_f{f_idx:03d}.png"
+        p_path.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(vid_u8[f_idx]).save(str(p_path))
         preview_paths.append(str(p_path))
     print(f"[decode] TurboVAED decoded {vid_u8.shape} in {t_vid:.2f}s | saved {len(preview_paths)} PNGs", flush=True)
@@ -1276,6 +1298,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
     t_aud = time.perf_counter() - t1
 
     wav_path = Path(args.out_wav) if args.out_wav else (OUTPUTS_DIR / "magi2_272p_mvp_audio.wav")
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
     pcm_i16 = np.ascontiguousarray((wav_44k_clipped * 32767.0).astype("<i2"))
     with wave.open(str(wav_path), "wb") as wf:
         wf.setnchannels(2)
@@ -1290,6 +1313,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
 
     # 3. Mux raw RGB24 video + stereo WAV into MP4 via ffmpeg
     mp4_path = Path(args.out_mp4)
+    mp4_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         FFMPEG_BIN,
         "-y",
@@ -1344,6 +1368,7 @@ def cmd_decode(args: argparse.Namespace) -> int:
         "peak_mlx_gib": round(mx.get_peak_memory() / (1024**3), 3),
     }
     m_path = Path(args.out_metrics)
+    m_path.parent.mkdir(parents=True, exist_ok=True)
     m_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
     print(f"[decode] MP4 saved -> {mp4_path} ({mp4_path.stat().st_size/1024:.1f} KiB) | metrics -> {m_path}", flush=True)
     return 0 if out["ok"] else 2
@@ -1554,6 +1579,8 @@ def main() -> int:
     p_gen.add_argument("--wired-limit-gib", type=float, default=92.0, help="Pin Metal residency set limit in GiB (0=disabled)")
     p_gen.add_argument("--forward-pair", action="store_true", help="Run cond/uncond paired per layer (best for SSD streaming; sequential is faster when full-resident)")
     p_gen.add_argument("--prompt", default="", help="Live text prompt (requires --text-encoder-dir)")
+    p_gen.add_argument("--prompt-file", default="", help="Path to UTF-8 text or structured JSON prompt file (requires --text-encoder-dir)")
+    p_gen.add_argument("--save-text-embeds", default="", help="Optional .safetensors path to save BF16 text_embed_cond/text_embed_uncond for downstream Refiner reuse")
     p_gen.add_argument("--negative-prompt", default="", help="Negative prompt (defaults to DEFAULT_NEGATIVE_PROMPT)")
     p_gen.add_argument("--text-encoder-dir", default="", help="Path to Qwen3.5 text_encoder weights dir")
     p_gen.add_argument("--i2v-latent", default="", help="Path to safetensors with pre-encoded first-frame Wan2.2 latent [1,48,1,H,W]")

@@ -1029,13 +1029,15 @@ def convert_qwen35_text_encoder(
     *,
     skip_layer: int | None = None,
     quantize: str | Mapping[str, Any] | QuantSpec | None = None,
+    norms_pre_added: bool | None = None,
 ) -> dict[str, Any]:
     """Convert HF/MLX Qwen3.5 checkpoint into aligned embed_tokens + layer_00..61 + manifest + tokenizer.
 
     Supports BF16 as well as MLX quantized checkpoints (4bit, 8bit, OptiQ-4bit mixed
     precision, oQ4, and mxfp8), or quantizing a BF16 source checkpoint via ``quantize``.
     Skips vision tower, layers >= n_layers_used (e.g. 62-63), final norm, and lm_head.
-    Pre-adds 1.0 to zero-centered RMSNorm weights and stores norms/A_log/dt_bias in F32.
+    Auto-detects whether RMSNorm weights already have +1.0 pre-added (mlx_lm checkpoints)
+    vs zero-centered HF checkpoints unless ``norms_pre_added`` is explicitly passed.
     Transposes depthwise conv1d weights from [C, 1, K] to MLX [C, K, 1].
     """
     src = Path(src_dir)
@@ -1118,12 +1120,22 @@ def convert_qwen35_text_encoder(
     # 2. Layers 0 .. n_layers_used - 1
     layer_paths: list[str] = []
     observed_specs: dict[str, QuantTensorSpec] = {}
+    source_norms_pre_added: bool | None = None if norms_pre_added is None else bool(norms_pre_added)
     for l_idx in range(cfg.n_layers_used):
         pairs = by_layer.get(l_idx)
         if not pairs:
             raise KeyError(f"Layer {l_idx} tensors missing in {src}")
         raw_layer = _read_keys([fk for fk, _ in pairs])
         by_subkey = {subkey: raw_layer[full_key] for full_key, subkey in pairs}
+        if source_norms_pre_added is None:
+            ln0 = by_subkey.get("input_layernorm.weight")
+            conv0 = by_subkey.get("linear_attn.conv1d.weight")
+            if ln0 is not None:
+                source_norms_pre_added = float(mx.mean(ln0.astype(mx.float32)).item()) > 0.5
+            else:
+                source_norms_pre_added = bool(
+                    conv0 is not None and conv0.ndim == 3 and conv0.shape[2] == 1 and conv0.shape[1] > 1
+                )
         converted: dict[str, mx.array] = {}
 
         prequant_projs = {
@@ -1163,7 +1175,11 @@ def convert_qwen35_text_encoder(
             if subkey in consumed:
                 continue
             if subkey in _ZERO_CENTERED_NORM_KEYS:
-                converted[subkey] = val.astype(mx.float32) + 1.0
+                converted[subkey] = (
+                    val.astype(mx.float32)
+                    if source_norms_pre_added
+                    else (val.astype(mx.float32) + 1.0)
+                )
             elif subkey in _PLAIN_F32_KEYS:
                 converted[subkey] = val.astype(mx.float32)
             elif subkey == "linear_attn.conv1d.weight":
@@ -1218,7 +1234,9 @@ def convert_qwen35_text_encoder(
         overrides=overrides,
     )
 
-    manifest_json = json.dumps(cfg.to_manifest_dict(), indent=2)
+    manifest_dict = cfg.to_manifest_dict()
+    manifest_dict["source_norms_pre_added"] = bool(source_norms_pre_added)
+    manifest_json = json.dumps(manifest_dict, indent=2)
     manifest_path = out / MANIFEST_FILENAME
     alt_manifest_path = out / ALT_MANIFEST_FILENAME
     manifest_path.write_text(manifest_json, encoding="utf-8")
@@ -1240,6 +1258,7 @@ def convert_qwen35_text_encoder(
         "manifest_path": str(manifest_path),
         "manifest_files": [str(manifest_path), str(alt_manifest_path)],
         "quant_spec": cfg.quant_spec.to_dict(),
+        "source_norms_pre_added": bool(source_norms_pre_added),
         "layer_files": layer_paths,
         "tokenizer_files": copied_tok,
     }

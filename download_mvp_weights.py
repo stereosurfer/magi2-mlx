@@ -20,7 +20,18 @@ def download_part(part: str) -> None:
     from huggingface_hub import snapshot_download
 
     t0 = time.time()
-    if part == "vae":
+    if part == "audio-vae":
+        out_dir = WEIGHTS_DIR / "ckpt"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"[download] Starting AudioVAE download into {out_dir} ...", flush=True)
+        path = snapshot_download(
+            repo_id=PREVIEW_REPO,
+            revision=PREVIEW_REV,
+            local_dir=str(out_dir),
+            allow_patterns=["stable-audio-open-1.0/*"],
+        )
+        print(f"[download] AudioVAE ready in {time.time() - t0:.1f}s -> {path}", flush=True)
+    elif part == "vae":
         out_dir = WEIGHTS_DIR / "ckpt"
         out_dir.mkdir(parents=True, exist_ok=True)
         print(f"[download] Starting VAE download into {out_dir} ...", flush=True)
@@ -41,13 +52,22 @@ def download_part(part: str) -> None:
             allow_patterns=["preview/*"],
         )
         print(f"[download] NVFP4 DiT ready in {time.time() - t0:.1f}s -> {path}", flush=True)
+    elif part == "all":
+        for sub in ("vae", "dit"):
+            download_part(sub)
     else:
         raise ValueError(f"Unknown part: {part}")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--part", choices=("vae", "dit"), required=True)
+    ap = argparse.ArgumentParser(
+        description="Download MAGI-2 Preview AudioVAE, TurboVAE, and NVFP4 DiT weights."
+    )
+    ap.add_argument(
+        "--part",
+        choices=("audio-vae", "vae", "dit", "all"),
+        required=True,
+    )
     args = ap.parse_args()
     download_part(args.part)
     return 0

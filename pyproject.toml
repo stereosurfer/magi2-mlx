@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-mlx"
-version = "0.2.0"
+version = "0.2.1"
 description = "Full-resident Apple Silicon MLX inference, Kernel-Turbo, M5 NAX NVFP4 MoE, Self-Block 3D sparse attention, TaylorSeer/CFG-Cache, streaming Qwen3.5 text encoder, I2V, 1080p Refiner, LoRA, and H100 distillation kit for MAGI-2 Preview."
 readme = "README.md"
 requires-python = ">=3.11"

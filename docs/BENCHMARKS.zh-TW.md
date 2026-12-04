@@ -61,7 +61,8 @@ M5 NAX 將 MoE 提速 `18.7×` 後，**Attention 成為全模型 74.1% 的時間
 | 初版 Dense MVP（`272p 5s`） | 80 | `753.07 s`（`18.83 s`） | `1.00×` | 峰值 `69.993 GiB`、`0.0 MB` swap |
 | **`dense_off`（`272p 5s`）** | 80 | **`422.49 s`**（`10.562 s`） | **`1.78×`** vs. MVP | 峰值 **`69.024 GiB`**、`vm_pressure = 1`、`swap_delta = -84.94 MB`；音訊 raw RMS `-55.50 dB`（`peak = 0.00606`） |
 | **`sb_balanced_accel_balanced`（`272p 5s`）** | **50**（`14` Taylor + `2` CFG-Cache + `10` force refresh） | **`252.00 s`（`4.20 分鐘`，`6.300 s`）** | **`1.677×`** vs. `dense_off`<br>**`2.99×`** vs. MVP | 峰值 **`69.025 GiB`**、`vm_pressure = 1`、`swap_delta = -132.94 MB`；Latent PSNR **`26.08 dB`**（`cos = 0.8825`）；解碼 pixel `std = 86.759` vs. `85.882`，狐狸毛髮／雪地／松樹銳利無鬼影；音訊 raw RMS **`-47.65 dB`**（`peak = 0.01745`、`cos = 0.8883`、`13` 次 clamp / `10` 次強制刷新） |
-| **`sb_balanced_accel_balanced`（`540p 5s`, `896×512`, Milestone 3）** | **47**（`13` Taylor + `7` CFG-Cache + `4` force refresh） | **`1,156.94 s`（`19.28 分鐘`，`28.924 s`）** ＋ `6.20 s` 解碼 | `nfe_speedup = 1.702×` | 峰值 **`70.326 GiB`**、`vm_pressure = 1`、`swap_delta = -80.0 MB`；**速度與記憶體可行性達標、畫質調優中**：松針／毛髮銳利度大幅優於 272p，但中／末幀可見狐狸前腳缺失且 `audio_peak = 1.0`（`raw_rms = -37.33 dB`），待補 `dense_off` 對照 |
+| **`sb_balanced_accel_balanced`（`540p 5s`, `896×512`, 雪狐 Milestone 3）** | **47**（`13` Taylor + `7` CFG-Cache + `4` force refresh） | **`1,156.94 s`（`19.28 分鐘`，`28.924 s`）** ＋ `6.20 s` 解碼 | `nfe_speedup = 1.702×` | 峰值 **`70.326 GiB`**、`vm_pressure = 1`、`swap_delta = -80.0 MB`；松針／毛髮銳利度大幅優於 272p，但雪球噴濺劇情造成視覺前肢遮擋與 `audio_peak = 1.0` 瞬態撞頂（`raw_rms = -37.33 dB`） |
+| **`sb_balanced_accel_balanced`（`540p 5s`, `896×512`, 多彩花市人像＋英語對話）** | **51**（`14` Taylor + `1` CFG-Cache + `12` force refresh） | **`1,254.40 s`（`20.91 分鐘`，`31.36 s`）** ＋ `8.73 s` 解碼 | `nfe_speedup = 1.569×` | 峰值 **`70.369 GiB`**、`vm_pressure = 1`、`0.0 MB` swap；**全程本地即時 `OptiQ-4bit` 3,914 字 JSON 編碼代表作**：五官對稱、五指輕觸向日葵自然、色彩飽滿、英語語音 `raw_rms = -29.92 dB`（`peak = 0.1699` 零破音） |
 
 ---
 
@@ -69,13 +70,13 @@ M5 NAX 將 MoE 提速 `18.7×` 後，**Attention 成為全模型 74.1% 的時間
 
 | 組件 | 權重／規格 | 本機實測表現 |
 | --- | --- | --- |
-| **`Qwen3.5-27B-OptiQ-4bit` 串流 Text Encoder** | `16.70 GB` 轉為 62 層 16 KiB 對齊分片（`207` 個 8-bit 投影覆寫 + 8-bit embed） | 轉檔 **`5.335 s`**；實編碼 `[11, 5120] bfloat16` **`1.969 s`**（init `0.224 s` + encode `1.744 s`），峰值僅 **`0.7719 GiB`** |
+| **`Qwen3.5-27B-OptiQ-4bit` 串流 Text Encoder** | `16.70 GB` 轉為 62 層 16 KiB 對齊分片（`207` 個 8-bit 投影覆寫 + 8-bit embed，`source_norms_pre_added=True`） | 修正預加 `+1.0` 重複加權後轉檔 **`7.474 s`**；盲測對齊上游 BF16 黃金向量：**`fox_cond cos = 0.982954`**（`rms ratio = 0.9883`）、**`neg_uncond cos = 0.990323`**（`rms ratio = 0.9954`）；實編碼 `[11, 5120] bfloat16` **`1.969 s`**（init `0.224 s` + encode `1.744 s`），峰值僅 **`0.7719 GiB`** |
 | **純 MLX `Wan2.2` I2V Encoder** | `Wan2.2_VAE.pth`（`2.82 GB`，`86/196` encoder keys `strict=True`） | FP32 `T=1 rel_l2 = 2.60e-5`（`T=5: 2.73e-5`）；`[256×448]` 載入＋編碼 **`0.251 s`**（峰值 `2.6721 GiB`） |
 | **`1080p@25fps` Refiner（`6.72B` 30 層 Window-Local GQA）** | `weights/ckpt/refiner`（`13.48 GB`、3 shards、`280/280` tensors `strict=True`） | 單元對齊 `9/9 PASS`（`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`）；`1920×1088@25fps` 5 步 MP4 管線 **`2,427.476 s`**（Stage 1 `57.865 s` / Stage 2 `2,242.931 s` / Stage 3 `126.599 s`），峰值鎖定在 **`46.492 GiB`**（`0` swap）。*(註：首測直接拿壓縮過的 272p MP4 以 `bf16` 重編碼造成低光閃爍，待改接 clean `540p` latent 直通。)* |
 
 ---
 
-## 五、七個關鍵工程踩坑與技術轉折
+## 五、八個關鍵工程踩坑與技術轉折
 
 1. **從 NO-GO 到 18.7× 暴衝的「參數傳法陷阱」**：v1 測試傳入 `lhs_indices=tok_ids` 時，MLX 悄悄略過 M5 NAX 融合核心 `affine_gather_qmm_rhs_nax` 退回慢路徑。改為先 gather 活化、傳 `lhs_indices=None, sorted_indices=True` 並搭配 `@mx.compile swiglu7` 後，單層 MoE 從 `5,841.51 ms` 掉到 **`312.04 ms`**，540p 10 秒 40 層全常駐跑出 **`83.92 s`**（反超 A100-40GB SSD 串流 `2.56×`）。
 2. **MLX SDPA 傳入 4D bool mask 不跳 tile 反而變慢**：實測傳入 `[1, 1, S, S]` 或 `[1, 24, S, S]` 稀疏遮罩非但不加速，反而**慢 `1.16×–1.30×`** 且暴增記憶體（`5.442 GiB` 起跳）。改為保留音訊／文字全稠密、只 Gather Top-K 3D 影像區塊的純 MLX **Selected-KV Sparse**，單層實測加速 **`2.71×–8.85×`**。
@@ -84,3 +85,4 @@ M5 NAX 將 MoE 提速 `18.7×` 後，**Attention 成為全模型 74.1% 的時間
 5. **`1080p Refiner` 從 `87 GiB + 14 GiB swap` 壓平到 `46.49 GiB`**：原本 30 層 × chunk 迴圈 × CFG 雙路完全懶惰求值，把 60 層共約 26 萬 token 同時堆進圖中；在每個 chunk 與每層邊界加上 `mx.eval()` 並限制 `8 GiB` cache 後，5 步精修穩穩停在 **`46.492 GiB`**、`0` swap。
 6. **拆解 1080p 低光噪點與閃爍的雙重元兇**：9/9 單元對齊證實 `6.72B` Refiner 權重與數學無誤；低光閃爍來自誤拿 **H.264 壓縮過之 `272p @ 12.5 fps` MP4** 經幀複製與硬放大 `4.3×`，再以 **`bfloat16` `Wan2.2_VAE` 重編碼**（量化誤差約為 FP32 的 `125×`：`3.3e-3` vs. `2.6e-5`）。改接 `540p` clean latent 直通（`--input-latent`）＋ `--vae-dtype float32` 解碼即可根治。
 7. **272p 5s 加速版 `16.03 dB` PSNR 與 `+146.8%` 音量差的判讀**：打開 [`assets/compare_272p_5s_fmid.png`](../assets/compare_272p_5s_fmid.png) 可見加速版（4.20 分鐘）紅狐與松樹細節銳利無模糊，低 pixel PSNR 純粹來自不同取樣路徑造成狐狸站姿與樹位微幅平移；音訊 raw RMS 從 `-55.50 dB`（極安靜雪地底噪 `0.001679`）變為 `-47.65 dB`（`0.004143`、`peak = 0.01745`、波形餘弦相似度 `0.8883`），只因基準分母接近靜音才顯成高百分比。
+8. **靠換新主題測試活逮 `OptiQ-4bit` 隱性 RMSNorm 重複 `+1.0` Bug**：首度以自家花市人像 JSON 提示詞進行實戰編碼時，因 `mlx-community/Qwen3.5-27B-OptiQ-4bit` 在轉檔時已預加 `+1.0`（不同於 HuggingFace 零中心權重），重複再加一次 `+1.0` 導致 62 層殘差振幅暴衝 `2.57×`（`RMS 10.85 vs 4.23`）。在 `text_encoder.py` 補上 `source_norms_pre_added` 自動偵測並於 `test_io_and_text.py` 加入回歸測試後，盲測對齊上游 PyTorch BF16 達 **`cos = 0.9903 / 0.9830`**（`RMS ratio = 0.9954 / 0.9883`），隨即一次跑出乾淨的 `540p` 花市人像英語開口示範片。

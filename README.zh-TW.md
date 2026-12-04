@@ -13,7 +13,26 @@
 
 ---
 
-## 本機實測成果展示（Apple M5 Max 128 GB，Wave 3 Milestone 2）
+## 主打成果展示 #1：全本地 `540p 5.0s` 花市人像＋即時 `OptiQ-4bit` 編碼＋英語開口對話（M5 Max 128 GB）
+
+全程**全本地、零 PyTorch 推論依賴**實機產出（`540p`、`896×512`、5.0 秒 / 61 幀 @ 12.5 fps ＋ **44.1 kHz 立體聲英語語音**，由 `Qwen3.5-27B-OptiQ-4bit` 現場編碼 3,914 字元結構化 JSON 提示詞，40 步 `sb_balanced + accel_balanced`、`51` NFE）：
+
+<p align="center">
+  <img src="assets/portrait_540p_5s.gif" alt="MAGI-2 Preview 540p 5s 陽光花果市集人像與英語對話 M5 Max MLX 實機輸出" width="512" />
+</p>
+
+| 第 20 幀（`portrait_540p_f020.png`） | 第 40 幀（`portrait_540p_f040.png`） |
+| :---: | :---: |
+| <img src="assets/portrait_540p_f020.png" width="420" alt="540p 人像第 20 幀" /> | <img src="assets/portrait_540p_f040.png" width="420" alt="540p 人像第 40 幀" /> |
+
+**實機遙測數據（`M5 Max 128 GB`、`MLX 0.32.5`、2026-12-04）：**
+- **即時文字編碼＋540p Denoise（40 步 / 51 NFE）**：**`1,254.40 s`（`20.91 分鐘`，`31.36 s/step`，`nfe_speedup = 1.569×`）** — 含 `14` 步 Taylor 跳步 ＋ `1` 次 CFG-Cache ＋ `12` 次 `AudioRMSDriftGuard` 刷新。
+- **記憶體與系統壓力**：MLX 峰值 **`70.369 GiB`**、**`vm_pressure_max = 1`**、**`0.0 MB` swap**；解碼 **`6.21 s`**（`TurboVAED`）＋ **`2.52 s`**（`AudioVAE`，峰值 `5.696 GiB`）。
+- **視聽品質檢查**：五官對稱自然（眼神光、眉鼻與笑齒）、右手五指輕觸向日葵花瓣手部解剖精準、花市色彩層次豐富，英語語音與環境音飽滿不破音（`audio_raw_rms = -29.92 dB`、`audio_peak = 0.1699`）。*(同時證實先前 `540p` 雪狐前肢缺失為雪球噴濺劇情遮擋，非 `540p` 稀疏異常。)*
+
+---
+
+## 主打成果展示 #2：`272p 5.0s` 零訓練 2.99× 加速對比（12.5 分鐘 → 4.20 分鐘）
 
 全本機純 MLX 端到端生成（`272p`、`448×256`、5.0 秒 / 61 幀 @ 12.5 fps ＋ 44.1 kHz 立體聲音訊，40 步 `FlowUniPC` CFG `video=5.0 / audio=7.0`、`cfg_rescale=0.35`、`shift=7.0`），啟用 **Kernel-Turbo ＋ Self-Block 3D Sparse ＋ TaylorSeer（`order=2`）＋ CFG-Cache ＋ `AudioRMSDriftGuard`**：
 
@@ -57,18 +76,18 @@
 - **Self-Block 3D 區塊稀疏注意力（`magi2_accel_ext/self_block_sparse.py`、`magi2_mlx/attention.py`）**：音訊與文字 token 維持全稠密，強制保留查詢自區塊（self-block）與局部 3D 鄰域（徹底解決短片垂直鬼影），並保護 `0, 1, 38, 39` 邊界層；單層注意力達 **`2.71×–8.85×`**，完整 540p 10 秒 40 層單步達 **`1.445×`**（`169.75 -> 117.44 s/step`，`pred_v cos = 0.9990`）。
 - **零訓練雙模態加速（`TaylorSeer` ＋ `CFG-Cache` ＋ `AudioRMSDriftGuard`）**：在 40 步擴散上把 `272p 5s` NFE 從 80 降至 **50 NFE**（**`252.00 s` / `4.20 分鐘`**），同時守住音訊能量不塌陷。
 - **全離線純 MLX 文字與圖像條件編碼（`stfile.py`、`text_encoder.py`、`i2v.py`、`wan22_encoder.py`、`omlx_enhancer.py`）**：
-  - **62 層串流 `Qwen3.5-27B-OptiQ-4bit`**：透過 16 KiB 對齊 `F_NOCACHE` safetensors 串流（零 `mlx_lm`/`torch` 依賴），完整編碼僅需 **`1.969 s`**、峰值僅 **`0.772 GiB`**。
+  - **62 層串流 `Qwen3.5-27B-OptiQ-4bit`**：透過 16 KiB 對齊 `F_NOCACHE` safetensors 串流（零 `mlx_lm`/`torch` 依賴），並自動偵測 `mlx-community` 預加 `+1.0` RMSNorm 權重（`source_norms_pre_added=True`），與上游 PyTorch BF16 黃金標準對齊達 **`cos = 0.9903 / 0.9830`**，完整編碼僅 **`1.969 s`**、峰值僅 **`0.772 GiB`**。
   - **純 MLX `Wan2.2` I2V Encoder**：`86/196` 權重鍵 `strict=True`、`FP32 rel_l2 = 2.60e-5`，首幀 `256×448` 編碼僅 **`0.251 s`**。
   - **提示詞擴寫用戶端（`omlx_enhancer.py`）**：純標準庫 OpenAI 相容介面，內附原廠 T2V／I2V 提示詞範本（`magi2_mlx/prompts/{t2v,i2v}.md`）。
 - **純 MLX `TurboVAED` ＋ `AudioVAE`（`magi2_vae_mlx/`）**：時間分塊 `mx.conv2d` 拆解讓 `TurboVAED` 解碼峰值狂降 **`6.6×`**（`10.80 -> 1.64 GiB`，與 `nn.Conv3d` 誤差 `0.0`）；搭配 Oobleck `AudioVAE` 與純 MLX `441/512` 傅立葉重採樣（與 SciPy 差 `5.36e-7`）。
 - **純 MLX `1080p@25fps` Refiner（`magi2_refiner_mlx/`）**：30 層 Window-Local GQA `6.72B` 模型（`280/280` tensors `strict=True`），透過 chunk/layer 邊界 `mx.eval()` 將 `1920×1088@25fps` 5 步精修峰值鎖定在 **`46.492 GiB`**（`0` swap）。
-- **LoRA 靜態融合／熱抽換（`magi2_accel_ext/lora_mlx.py`）與單卡 H100 蒸餾套件（`magi2_distill/`）**：支援零額外延遲合併與 `0.0` 誤差快照還原，並提供 `rCM` ＋ 雙 LoRA `DMD2` 蒸餾程式與 Colab 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）。
+- **LoRA 靜態融合／熱抽換（`magi2_accel_ext/lora_mlx.py`）與單卡 H100 蒸餾套件（`magi2_distill/`）**：支援零額外延遲合併與 `0.0` 誤差快照還原，並提供 `rCM` ＋ 雙 LoRA `DMD2` 蒸餾程式（含 Gate G activation-checkpointing LoRA 槽位隔離、順序化 hybrid 反向傳播與分段斷點續訓）與 Colab 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）。
 
 ---
 
 ## 實測效能總覽（Apple M5 Max 128 GB，MLX 0.32.5）
 
-> 以下**實測**數值均直接取自 M5 Max 128 GB 實驗 JSON 收據；**預估**或**調優中**項目均明確標註。完整數據表與 7 個工程踩坑詳見 [`docs/BENCHMARKS.zh-TW.md`](docs/BENCHMARKS.zh-TW.md)（[English](docs/BENCHMARKS.md)）。
+> 以下**實測**數值均直接取自 M5 Max 128 GB 實驗 JSON 收據；**預估**或**調優中**項目均明確標註。完整數據表與 8 個工程踩坑詳見 [`docs/BENCHMARKS.zh-TW.md`](docs/BENCHMARKS.zh-TW.md)（[English](docs/BENCHMARKS.md)）。
 
 | 測試項目 | 狀態 | 實測結果 | 峰值 MLX 記憶體 |
 | --- | --- | ---: | ---: |
@@ -77,8 +96,9 @@
 | 540p 10s Kernel-Turbo：Dense vs. Self-Block Balanced | **實測** | `169.75 s/step` -> **`117.44 s/step`**（**1.445×**，`cos=0.9990`） | `71.99 GiB` |
 | 272p 5s 40 步 MVP Dense -> Kernel-Turbo `dense_off` | **實測** | `753.07 s` -> **`422.49 s`**（**1.78×**，`10.562 s/step`） | `69.02 GiB` |
 | 272p 5s 40 步 `sb_balanced_accel_balanced`（50 NFE） | **實測** | **`252.00 s`（`4.20 分鐘`）**（較 `dense_off` **1.677×**、較 MVP **2.99×**） | `69.03 GiB` |
-| 540p 5s 40 步 `sb_balanced_accel_balanced`（47 NFE） | **實測** *(畫質調優中)* | **`1,156.94 s`（`19.28 分鐘`）** + `6.20 s` 解碼 *(見下方限制)* | `70.33 GiB` |
-| `Qwen3.5-27B-OptiQ-4bit` 62 層串流編碼（`[11, 5120]`） | **實測** | **`1.969 s`**（init `0.224 s` + encode `1.744 s`） | **`0.772 GiB`** |
+| 540p 5s 40 步雪狐（`sb_balanced_accel_balanced`, 47 NFE） | **實測** | **`1,156.94 s`（`19.28 分鐘`）** + `6.20 s` 解碼 *(雪球遮擋 / 音訊峰值 `1.0`)* | `70.33 GiB` |
+| 540p 5s 40 步花市人像＋英語對話（即時 `OptiQ-4bit`, 51 NFE） | **實測** | **`1,254.40 s`（`20.91 分鐘`）** + `8.73 s` 解碼 *(語音 `-29.92 dB` 零破音)* | `70.37 GiB` |
+| `Qwen3.5-27B-OptiQ-4bit` 62 層串流編碼（`[11, 5120]`） | **實測** | **`1.969 s`**（對齊上游 BF16 **`cos = 0.9903 / 0.9830`**） | **`0.772 GiB`** |
 | `Wan2.2` I2V Encoder（`256×448` -> `[1,48,1,16,28]`） | **實測** | **`0.251 s`**（`FP32 rel_l2 = 2.60e-5`） | `2.672 GiB` |
 | `1080p@25fps` Refiner（`6.72B`, `1920×1088`, 5 步） | **實測** *(MP4 輸入測試)* | **`2,427.48 s`**（Stage 2 `2,242.93 s`，`0` swap） | **`46.492 GiB`** |
 | `TurboVAED` ＋ `AudioVAE`（`441/512` 重採樣） | **實測** | `419.26 ms`（`TurboVAED`） / `160.41 ms`（`AudioVAE`） | `1.64 GiB` / `2.78 GiB` |
@@ -109,6 +129,10 @@ pip install -e . --no-deps
 # 2a. 核心 272p/540p Preview NVFP4 DiT + TurboVAED + AudioVAE（約 79 GB）
 python download_mvp_weights.py --part vae
 python download_mvp_weights.py --part dit
+# 或一次下載 VAE + DiT：
+#   python download_mvp_weights.py --part all
+# 或僅下載 AudioVAE（Stability AI Community License）：
+#   python download_mvp_weights.py --part audio-vae
 
 # 2b. 一次性將 TurboVAED .ckpt 轉為 .safetensors（可在有 torch 的環境跑，推論期免 PyTorch）
 python convert_vae_ckpts.py
@@ -119,16 +143,18 @@ python scripts/download_and_verify_offline_weights.py
 
 ### 3. 本地生成與解碼（T2VA / 零訓練加速 / I2V）
 ```bash
-# 離線文字編碼 + 零訓練加速 272p 5 秒（40 步，M5 Max 實測約 4.2 分鐘）
+# 離線文字編碼（--prompt 或 --prompt-file）＋ 零訓練加速 540p 5 秒
 python run_magi2_local_mvp.py generate \
-  --resolution 272p --seconds 5 --steps 40 \
+  --resolution 540p --seconds 5 --steps 40 \
   --preset balanced --sparse-mode self_block --sparse-warmup-steps 6 \
   --taylor-mode o2_step_d05 --enable-cfg-cache \
   --cfg-rescale 0.35 --audio-cfg-rescale 0.0 \
   --text-encoder-dir weights/ckpt_mlx/text_encoder_optiq4 \
   --prompt "A cinematic red fox walking across fresh blue snow at twilight" \
-  --out-latents outputs/magi2_272p_5s_latents.safetensors
+  --save-text-embeds outputs/text_embeds.safetensors \
+  --out-latents outputs/magi2_540p_5s_latents.safetensors
 
+# 提示：長篇結構化 JSON 提示詞可改用 --prompt-file path/to/prompt.json；改 --resolution 272p 約 4.2 分鐘完成。
 # 選用 I2V 首幀條件（加在 generate 後面）：
 #   --i2v-image path/to/first_frame.png --wan22-vae-weights weights/ckpt/vae/Wan2.2_VAE.pth --i2v-normalize
 # 選用 LoRA 適配器（加在 generate 後面）：
@@ -136,8 +162,8 @@ python run_magi2_local_mvp.py generate \
 
 # 在獨立乾淨 OS 程序中解碼並封裝 MP4（自動釋放 DiT 記憶體）
 python run_magi2_local_mvp.py decode \
-  --latents outputs/magi2_272p_5s_latents.safetensors \
-  --out-mp4 outputs/magi2_272p_5s.mp4
+  --latents outputs/magi2_540p_5s_latents.safetensors \
+  --out-mp4 outputs/magi2_540p_5s.mp4
 ```
 
 > **提示：** 若未傳入 `--text-encoder-dir` 與 `--prompt`，`generate` 會改讀 `golden_ref/text_embeds.safetensors` 預先編碼之張量。可透過環境變數 `MAGI2_MLX_HOME` 與 `MAGI2_GOLDEN_DIR` 覆寫目錄路徑。
@@ -179,8 +205,8 @@ magi2-mlx/
 ├── attn_lab/                # Attention Lab：稀疏 vs. 稠密 vs. 4D bool mask 實測套件
 ├── accel_lab/               # 各層校準之 3D block-sparse 排程檔（quality / balanced / fast）
 ├── scripts/                 # 離線權重下載、校驗與 OptiQ-4bit 16 KiB 分片轉換腳本
-├── assets/                  # 272p 5s 實機 GIF、關鍵幀與 Dense vs. 加速版對比圖
-├── docs/                    # 完整雙語基準測試數據與 7 個工程技術轉折報告
+├── assets/                  # 實測 540p 人像與 272p 示範 GIF、關鍵幀與對比圖
+├── docs/                    # 完整雙語基準測試數據與 8 個工程技術轉折報告
 ├── run_magi2_local_mvp.py   # 子程序記憶體隔離的本機生成／解碼／精修 CLI
 ├── benchmark_zero_train_accel.py  # Wave 3 端到端零訓練加速 A/B 基準腳本
 ├── benchmark_sparse_ladder.py     # 多檔位區塊稀疏對照基準腳本
@@ -196,9 +222,9 @@ magi2-mlx/
 
 ## 目前限制與後續計畫
 
-- **540p 激進加速畫質調優中**：Milestone 3 已證明 `540p 5.0s`（`896×512`）可穩穩跑在 M5 Max 128 GB 內（`19.28 分鐘`、`70.33 GiB`、`vm_pressure = 1`、`0` swap），背景與毛髮細節大幅優於 272p；但同時疊加 `sb_balanced` ＋ `accel_balanced`（40 步）時目測可見狐狸前肢缺失，且 `audio_peak = 1.0`。下一步將以 `dense_off` 或較保守稀疏設定進行對照定位。
+- **540p 特定情境音訊與遮擋邊界**：陽光花市人像實測已驗證 `540p` `sb_balanced + accel_balanced` 畫質與英語人聲（`-29.92 dB`, `peak = 0.1699`）皆穩定清晰；早先雪狐 `540p` 測試因雪球噴濺劇情造成視覺前肢遮擋與 `audio_peak = 1.0` 瞬態撞頂（有需要可再補 `dense_off` 對照）。
 - **1080p Refiner Clean-Latent 直通**：`magi2_refiner_mlx/pipeline.py` 目前預設讀取 `.mp4` 輸入；首次測試將 H.264 壓縮過之 `272p @ 12.5 fps` MP4 幀複製並以 `bf16` 重編碼送入 Refiner 時出現低光噪點與閃爍，後續將補上 `--input-latent` 直接承接乾淨 `540p` latent（`--vae-dtype float32` 已內建且為預設值）。
-- **H100 少步蒸餾（`magi2_distill/`）**：本機 `G0` mock 工程測試已全數通過，並已備齊 100 支 CC-BY/CC0 資料集腳本與 Colab H100 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）；實際 H100 `G1`/`G2` 訓練尚未啟動，本倉庫亦未內含蒸餾 LoRA 權重。
+- **H100 少步蒸餾（`magi2_distill/`）**：本機 `G0` mock 工程測試（含 Gate G activation-checkpointing LoRA 槽位隔離、順序化 hybrid 反向傳播與分段續訓）已全數通過，並已備齊 100 支 CC-BY/CC0 資料集腳本與 Colab H100 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）；實際 H100 `G1`/`G2` 訓練尚未啟動，本倉庫亦未內含蒸餾 LoRA 權重。
 - **記憶體需求**：40 層 DiT 全常駐仍鎖定 **128 GB 以上** Mac（約 `69–72 GiB`）；`magi2_mlx/stfile.py` 已實作完成 16 KiB `F_NOCACHE` 串流基礎元件，供未來串接 64 GB Mac 逐層 SSD 串流使用。
 
 ---

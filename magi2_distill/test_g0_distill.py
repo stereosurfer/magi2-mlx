@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import re
 import shutil
@@ -521,6 +522,105 @@ class TestG0Distill(unittest.TestCase):
         print(
             f"[Gate F] loss {losses[0]:.4f} -> {losses[-1]:.4f}, "
             f"audio_rms_rel_diff={last_rel_diff:+.4f}, cli_dry_run_steps={result['steps_completed']}"
+        )
+
+    def test_g_layer_checkpoint_critic_slot_and_chunked_resume(self) -> None:
+        from torch.utils.checkpoint import checkpoint as torch_ckpt
+        from magi2_distill.lora_fixed import use_lora_slot
+
+        model = MockMagi2Model(dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        adapters = add_lora(
+            model,
+            preset="all",
+            rank=4,
+            slots=("student", "critic"),
+            active_slot="student",
+        )
+        batch = make_synthetic_batch(seed=77)
+        stu_params = slot_parameters(adapters, "student")
+        crit_params = slot_parameters(adapters, "critic")
+
+        def ckpt_fwd(v, a, ctx, sig):
+            # Need at least one tensor with requires_grad=True for non-reentrant checkpointing
+            v_req = v.detach().requires_grad_(True)
+            return torch_ckpt(lambda vx: model(vx, a, ctx, sig), v_req, use_reentrant=False)
+
+        set_slot_requires_grad(adapters, "student", False)
+        set_slot_requires_grad(adapters, "critic", True)
+        for p in stu_params + crit_params:
+            p.grad = None
+
+        c_loss, _ = dmd2_critic_loss(
+            ckpt_fwd,
+            adapters,
+            batch["video"],
+            batch["audio"],
+            batch["text"],
+            torch.tensor(0.5),
+            torch.tensor(0.4),
+        )
+        # Reproduces MAGI2_LAYER_CHECKPOINT=1: backward MUST happen with critic slot active!
+        with use_lora_slot(adapters, "critic"):
+            c_loss.backward()
+
+        self.assertTrue(torch.isfinite(c_loss))
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for p in crit_params))
+        self.assertTrue(all(p.grad is None for p in stu_params))
+
+        # Verify chunked resume: 4 steps -> resume to 8 steps + valid run_summary.json
+        resume_out = os.path.join(self.tmp_dir, "chunked_resume")
+        res1 = train_main(
+            [
+                "--dry-run-mock",
+                "--mode",
+                "hybrid",
+                "--steps",
+                "4",
+                "--out",
+                resume_out,
+                "--eval-every",
+                "2",
+                "--last-every",
+                "2",
+                "--log-every",
+                "2",
+            ]
+        )
+        self.assertEqual(res1["steps_completed"], 4)
+        stu_ckpt = os.path.join(resume_out, "adapter_student_last.safetensors")
+        self.assertTrue(os.path.isfile(stu_ckpt))
+
+        res2 = train_main(
+            [
+                "--dry-run-mock",
+                "--mode",
+                "hybrid",
+                "--steps",
+                "8",
+                "--out",
+                resume_out,
+                "--resume",
+                stu_ckpt,
+                "--eval-every",
+                "4",
+                "--last-every",
+                "2",
+                "--log-every",
+                "2",
+            ]
+        )
+        self.assertEqual(res2["steps_completed"], 8)
+        self.assertFalse(res2["aborted"])
+        self.assertTrue(all(math.isfinite(x) for x in res2["loss_tail"]))
+        summary_file = os.path.join(resume_out, "run_summary.json")
+        self.assertTrue(os.path.isfile(summary_file))
+        summary_disk = json.loads(open(summary_file, encoding="utf-8").read())
+        self.assertEqual(summary_disk["steps_completed"], 8)
+        self.assertGreater(len(summary_disk["loss_tail"]), 0)
+        print(
+            f"[Gate G] ckpt critic slot isolated grads verified; "
+            f"chunked resume 4->8 steps_completed={summary_disk['steps_completed']}"
         )
 
 

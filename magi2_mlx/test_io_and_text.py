@@ -1113,6 +1113,36 @@ def test_qwen35_quantized_variants() -> dict[str, Any]:
             "cos_vs_bf16": round(cos_otf, 6),
         }
 
+        # Regression check: mlx_lm checkpoints already have +1.0 pre-added to RMSNorm weights and [C, K, 1] conv1d
+        pre_src = root / "src_mlx_preadded"
+        pre_out = root / "mlx_preadded"
+        pre_src.mkdir(parents=True)
+        (pre_src / "config.json").write_text(json.dumps(base_cfg, indent=2), encoding="utf-8")
+        _build_minimal_tokenizer(pre_src)
+        pre_entries: dict[str, tuple[str, tuple[int, ...], bytes]] = {}
+        for k, arr in sorted(raw_np.items()):
+            if k.endswith(("input_layernorm.weight", "post_attention_layernorm.weight", "q_norm.weight", "k_norm.weight")):
+                pre_entries[k] = _np_to_raw_entry(arr + 1.0, "F32")
+            elif k.endswith("conv1d.weight"):
+                pre_entries[k] = _np_to_raw_entry(np.transpose(arr, (0, 2, 1)), "BF16")
+            elif "norm" in k or "A_log" in k or "dt_bias" in k:
+                pre_entries[k] = _np_to_raw_entry(arr, "F32")
+            else:
+                pre_entries[k] = _np_to_raw_entry(arr, "BF16")
+        _write_unaligned_safetensors(pre_src / "model.safetensors", pre_entries)
+        conv_pre = convert_qwen35_text_encoder(pre_src, pre_out)
+        assert conv_pre["source_norms_pre_added"] is True, "Expected auto-detection of pre-added RMSNorms"
+        assert conv_bf16["source_norms_pre_added"] is False, "Expected HF zero-centered RMSNorms"
+        with Qwen35StreamingEncoder(pre_out, window=2) as enc_pre:
+            f_pre = enc_pre.encode(prompt_text)
+            mx.eval(f_pre)
+            pre_rel_l2 = float(
+                np.linalg.norm(np.array(f_pre.astype(mx.float32)) - bf16_np)
+                / (np.linalg.norm(bf16_np) + 1e-8)
+            )
+            assert pre_rel_l2 < 1e-3, f"Pre-added RMSNorm regression failed: rel_l2={pre_rel_l2}"
+        variant_reports["pre_added_norm_regression"] = {"rel_l2_vs_bf16": round(pre_rel_l2, 6)}
+
     return {"ok": True, "variants": variant_reports}
 
 

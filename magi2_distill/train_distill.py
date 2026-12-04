@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import glob
+import json
 import math
 import os
 import random
@@ -68,6 +69,7 @@ def configure_h100_env() -> None:
         "MAGI2_MOE_QUANT": "nvfp4",
         "MAGI2_MOE_CPU_OFFLOAD": "1",
         "MAGI2_MOE_PREFETCH": "1",
+        "MAGI2_ATTN_BACKEND": "sdpa",
     }
     for k, v in defaults.items():
         os.environ.setdefault(k, v)
@@ -285,7 +287,7 @@ def run_distill_loop(
 
     state_path = os.path.join(args.out, "train_state.pt")
     if args.resume and os.path.isfile(state_path):
-        state = torch.load(state_path, map_location="cpu")
+        state = torch.load(state_path, map_location="cpu", weights_only=False)
         if int(state.get("step", -1)) == start_step:
             student_opt.load_state_dict(state["student_optimizer"])
             if critic_opt is not None and "critic_optimizer" in state:
@@ -350,12 +352,17 @@ def run_distill_loop(
 
     t_start = time.monotonic()
     loss_history: list[float] = []
+    step_times: list[float] = []
+    max_peak_vram_gib = 0.0
     aborted = False
     abort_reason = ""
     last_val: dict[str, float] = {}
     last_step = start_step
 
     for step in range(start_step, args.steps):
+        t_step_start = time.monotonic()
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
         elapsed = time.monotonic() - t_start
         abort, total_cu, reason = cu_guard.check_budget(elapsed)
         if abort:
@@ -391,7 +398,8 @@ def run_distill_loop(
                     sig_c,
                     audio_weight=args.audio_weight,
                 )
-                c_loss.backward()
+                with use_lora_slot(adapters, "critic"):
+                    c_loss.backward()
                 c_gn = torch.nn.utils.clip_grad_norm_(
                     critic_params, args.clip if args.clip > 0 else float("inf")
                 )
@@ -431,6 +439,11 @@ def run_distill_loop(
                     audio_weight=a_w,
                     audio_rms_weight=a_rms_w,
                 )
+                with use_lora_slot(adapters, "student"):
+                    (loss / args.accum).backward()
+                step_loss_accum += float(loss.detach().item()) / args.accum
+                step_metrics = m
+                del loss
             elif args.mode == "dmd2":
                 sig_d = torch.tensor(sample_sigma(args.sigma, args.shift), device=device)
                 loss, m = dmd2_generator_loss(
@@ -446,7 +459,12 @@ def run_distill_loop(
                     audio_weight=a_w,
                     audio_rms_weight=a_rms_w,
                 )
-            else:  # hybrid
+                with use_lora_slot(adapters, "student"):
+                    (loss / args.accum).backward()
+                step_loss_accum += float(loss.detach().item()) / args.accum
+                step_metrics = m
+                del loss
+            else:  # hybrid (sequential backward halves activation peak under layer checkpointing)
                 sig_d = torch.tensor(sample_sigma(args.sigma, args.shift), device=device)
                 rcm_l, rcm_m = rcm_consistency_loss(
                     forward_fn,
@@ -462,6 +480,11 @@ def run_distill_loop(
                     audio_weight=a_w,
                     audio_rms_weight=a_rms_w,
                 )
+                with use_lora_slot(adapters, "student"):
+                    ((args.rcm_weight * rcm_l) / args.accum).backward()
+                rcm_val = float(rcm_l.detach().item())
+                del rcm_l
+
                 dmd_l, dmd_m = dmd2_generator_loss(
                     forward_fn,
                     adapters,
@@ -475,12 +498,15 @@ def run_distill_loop(
                     audio_weight=a_w,
                     audio_rms_weight=0.0,
                 )
-                loss = args.rcm_weight * rcm_l + args.dmd_weight * dmd_l
-                m = {**rcm_m, **dmd_m, "total_loss": float(loss.detach().item())}
+                with use_lora_slot(adapters, "student"):
+                    ((args.dmd_weight * dmd_l) / args.accum).backward()
+                dmd_val = float(dmd_l.detach().item())
+                del dmd_l
 
-            (loss / args.accum).backward()
-            step_loss_accum += float(loss.detach().item()) / args.accum
-            step_metrics = m
+                total_val = args.rcm_weight * rcm_val + args.dmd_weight * dmd_val
+                m = {**rcm_m, **dmd_m, "total_loss": total_val}
+                step_loss_accum += total_val / args.accum
+                step_metrics = m
 
         all_student_params = student_lora_params + native_params
         grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -494,12 +520,21 @@ def run_distill_loop(
         ema_decay_now = ema_tracker.update(step)
         loss_history.append(step_loss_accum)
         last_step = step + 1
+        step_elapsed = time.monotonic() - t_step_start
+        step_times.append(step_elapsed)
+        peak_vram_gib = (
+            torch.cuda.max_memory_allocated(device) / 2**30 if device.type == "cuda" else 0.0
+        )
+        if peak_vram_gib > max_peak_vram_gib:
+            max_peak_vram_gib = peak_vram_gib
 
         if (step + 1) % args.log_every == 0 or step == start_step:
+            vram_str = f" peak_vram={peak_vram_gib:.2f}GiB" if device.type == "cuda" else ""
             print(
                 f"[distill:{args.mode}] step {step + 1}/{args.steps} loss={step_loss_accum:.4f} "
                 f"critic={critic_loss_val:.4f} rms_diff={step_metrics.get('audio_rms_rel_diff', 0.0):+.4f} "
-                f"ema_d={ema_decay_now:.4f} cu={total_cu:.2f}/{args.max_cu_budget:.1f}",
+                f"ema_d={ema_decay_now:.4f} cu={total_cu:.2f}/{args.max_cu_budget:.1f} "
+                f"step_s={step_elapsed:.1f}s{vram_str}",
                 flush=True,
             )
 
@@ -528,14 +563,28 @@ def run_distill_loop(
         last_val = evaluate_validation(forward_fn, adapters, ema_tracker, val_samples, device)
     save_checkpoint(last_step, "last")
 
-    return {
+    mean_step_s = (sum(step_times) / len(step_times)) if step_times else 0.0
+    cumulative_cu = cu_guard.cumulative_cu(time.monotonic() - t_start)
+    run_summary_payload = {
         "steps_completed": last_step,
-        "loss_history": loss_history,
-        "final_eval": last_val,
         "aborted": aborted,
         "abort_reason": abort_reason,
+        "final_eval": last_val,
+        "cumulative_cu": cumulative_cu,
+        "max_peak_vram_gib": max_peak_vram_gib,
+        "mean_step_s": mean_step_s,
+        "loss_tail": loss_history[-10:],
+    }
+    summary_path = os.path.join(args.out, "run_summary.json")
+    with open(summary_path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(run_summary_payload, f, indent=2, ensure_ascii=False)
+    os.replace(summary_path + ".tmp", summary_path)
+
+    return {
+        **run_summary_payload,
+        "loss_history": loss_history,
         "adapter_last_path": os.path.join(args.out, "adapter_last.safetensors"),
-        "cumulative_cu": cu_guard.cumulative_cu(time.monotonic() - t_start),
+        "summary_path": summary_path,
     }
 
 
@@ -627,7 +676,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     files = sorted(f for c in args.cache for f in glob.glob(os.path.join(c, "*.pt")))
     if not files:
         raise SystemExit(f"No .pt samples found in {args.cache}")
-    samples = [torch.load(f, map_location="cpu") for f in files]
+    samples = [torch.load(f, map_location="cpu", weights_only=False) for f in files]
     n_val = min(args.val_count, max(1, len(samples) // 10)) if len(samples) > 1 else 0
     val_samples = samples[-n_val:] if n_val > 0 else []
     train_samples = samples[:-n_val] if n_val > 0 else samples

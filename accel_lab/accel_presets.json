@@ -2350,8 +2350,6 @@
       }
     },
     "cu_budget": {
-      "ai_ultra_remaining_cu": 2478.82,
-      "ai_pro_remaining_cu": 592.4,
       "measured_a100_rate_cu_hr": 9.59,
       "h100_rate_note": "No H100 Colab receipt observed in workspace; H100 CU costs are parameterized across 12/15/20 CU/hr scenarios pending 1st Colab probe.",
       "phases": [
@@ -2391,21 +2389,15 @@
       "scenario_matrix": {
         "rate_12_cu_hr": {
           "total_cu_low": 116.4,
-          "total_cu_high": 186.0,
-          "pct_of_ultra_balance_low": 4.7,
-          "pct_of_ultra_balance_high": 7.5
+          "total_cu_high": 186.0
         },
         "rate_15_cu_hr": {
           "total_cu_low": 145.5,
-          "total_cu_high": 232.5,
-          "pct_of_ultra_balance_low": 5.9,
-          "pct_of_ultra_balance_high": 9.4
+          "total_cu_high": 232.5
         },
         "rate_20_cu_hr": {
           "total_cu_low": 194.0,
-          "total_cu_high": 310.0,
-          "pct_of_ultra_balance_low": 7.8,
-          "pct_of_ultra_balance_high": 12.5
+          "total_cu_high": 310.0
         }
       }
     },
