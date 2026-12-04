@@ -1,0 +1,36 @@
+# Local weights, golden references, and generated media
+weights/
+golden_ref/
+outputs/
+
+# Large model checkpoints & media artifacts
+*.safetensors
+*.ckpt
+*.pth
+*.pt
+*.bin
+*.mp4
+*.wav
+*.tar.gz
+*.zip
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+.venv/
+venv/
+
+# macOS & temporary files
+.DS_Store
+*.command
+_colab*
+nvfp4_convert_check.json
+nvfp4_real_slice_check.json
+attn_lab/attn_lab_metrics.json

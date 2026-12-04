@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magi2-mlx"
+version = "0.1.0"
+description = "Full-resident Apple Silicon MLX inference, M5 NAX NVFP4 MoE, Selected-KV 3D block-sparse attention, and pure-MLX VAEs for MAGI-2 Preview."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [
+  { name = "StereoSurfer" },
+]
+keywords = ["apple-silicon", "mlx", "magi-2", "video-generation", "moe", "nvfp4", "sparse-attention"]
+dependencies = [
+  "mlx>=0.32.5",
+  "numpy>=1.26.0",
+  "pillow>=10.0.0",
+  "safetensors>=0.4.0",
+  "huggingface-hub>=0.28.0",
+]
+
+[project.optional-dependencies]
+convert = [
+  "torch>=2.2.0",
+]
+scipy = [
+  "scipy>=1.11.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/stereosurfer/magi2-mlx"
+Repository = "https://github.com/stereosurfer/magi2-mlx"
+
+[tool.setuptools.packages.find]
+include = ["magi2_mlx*", "magi2_vae_mlx*"]
