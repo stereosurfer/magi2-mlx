@@ -17,9 +17,12 @@ export MAGI2_NO_MAGI_COMPILER=1
 export MAGI2_MOE_QUANT=nvfp4
 export MAGI2_MOE_CPU_OFFLOAD=1
 export MAGI2_MOE_PREFETCH=1
+export MAGI2_ATTN_BACKEND=sdpa
+export MAGI2_VAE_NO_COMPILE=1
+export TORCH_COMPILE_DISABLE=1
 ```
 
-Expected peak VRAM from `docs/BENCHMARKS.md`:
+Projected single-H100 VRAM envelopes (estimated from layer/activation footprint modeling):
 
 | Config | Peak Est | 80 GB Fit | Notes |
 |---|---:|:---:|---|

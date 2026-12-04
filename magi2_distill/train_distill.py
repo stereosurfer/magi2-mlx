@@ -70,6 +70,8 @@ def configure_h100_env() -> None:
         "MAGI2_MOE_CPU_OFFLOAD": "1",
         "MAGI2_MOE_PREFETCH": "1",
         "MAGI2_ATTN_BACKEND": "sdpa",
+        "MAGI2_VAE_NO_COMPILE": "1",
+        "TORCH_COMPILE_DISABLE": "1",
     }
     for k, v in defaults.items():
         os.environ.setdefault(k, v)

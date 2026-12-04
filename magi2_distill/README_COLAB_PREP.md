@@ -1,6 +1,6 @@
 # MAGI-2 Few-Step Distillation — Colab H100 Dataset Prep & Launch Guide
 
-> **Dataset Mix**: `100` open-licensed (CC-BY / CC0 / Public-Domain) audio-video clips (`~80%` real live-action + `~20%` animation/VFX across `>= 45` distinct source films, hard cap `<= 2–3` clips per source), `1280x720` H.264, `8.0s`, `44.1 kHz` stereo AAC, `train_precompute.py` compat `100/100`, multimodal visually inspected captions.
+> **Dataset Mix**: `100` open-licensed (CC-BY / CC0 / Public-Domain) audio-video clips (`~80%` real live-action + `~20%` animation/VFX across `65` distinct source films, hard cap `<= 2` clips per source), `1280x720` H.264, `8.0s`, `44.1 kHz` stereo AAC, `train_precompute.py` compat `100/100`, multimodal visually inspected captions.
 > **One-Click Notebook**: `MAGI2-Distill/MAGI2_H100_Distillation_G1_G2.ipynb` (Open in Google Colab -> Runtime: H100 80GB -> Run All).
 > **Drive Root**: `MAGI2-Distill/` (`MAGI2_H100_Distillation_G1_G2.ipynb`, `magi2_distill_code.tar.gz`, `raw_clips/public_raw_clips_100.tar`, `dataset_manifest.json`, `public_dataset_contact_sheet.png`, `cache_272p/`, `checkpoints/`).
 
@@ -41,6 +41,9 @@ export MAGI2_NO_MAGI_COMPILER=1
 export MAGI2_MOE_QUANT=nvfp4
 export MAGI2_MOE_CPU_OFFLOAD=1
 export MAGI2_MOE_PREFETCH=1
+export MAGI2_ATTN_BACKEND=sdpa
+export MAGI2_VAE_NO_COMPILE=1
+export TORCH_COMPILE_DISABLE=1
 
 bash scripts/download_weights.sh --dest "$MAGI2_CKPT_ROOT" --only preview,vae,stable-audio-open-1.0,text_encoder
 ```
