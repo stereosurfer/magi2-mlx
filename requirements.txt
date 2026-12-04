@@ -3,3 +3,4 @@ numpy>=1.26.0
 pillow>=10.0.0
 safetensors>=0.4.0
 huggingface-hub>=0.28.0
+tokenizers>=0.20.0

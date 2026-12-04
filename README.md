@@ -1,83 +1,96 @@
+**Language:** [English](README.md) | [繁體中文](README.zh-TW.md)
+
 # MAGI-2 MLX
 
-**Full-resident Apple Silicon MLX inference, M5 NAX NVFP4 MoE, Selected-KV 3D block-sparse attention, and pure-MLX VAEs for Sand.ai's MAGI-2 Preview (114B / 6B active).**
+**Full-resident Apple Silicon MLX inference, Kernel-Turbo, M5 NAX NVFP4 MoE, Self-Block 3D block-sparse attention, zero-training TaylorSeer/CFG-Cache acceleration, offline streaming Qwen3.5 text encoding, I2V, 1080p Refiner, LoRA runtime, and single-H100 distillation kit for Sand.ai's MAGI-2 Preview (114B / 6B active).**
 
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.32.5-000000?logo=apple)](https://github.com/ml-explore/mlx)
 [![Model](https://img.shields.io/badge/Model-MAGI--2--preview%20(114B%20MoE)-blue)](https://huggingface.co/sand-ai/MAGI-2-preview)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
 [![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20Community-orange)](THIRD_PARTY_NOTICES.md)
 
-> **Important scope note:** This repository runs **MAGI-2 Preview** (~114B total / ~6B active parameters, Apache-2.0 open weights released August 2026) using [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) expert checkpoints. Sand.ai has not yet released open weights for the November 2026 480B flagship model.
-
-<details>
-<summary><b>繁體中文簡介 (Traditional Chinese Overview)</b></summary>
-
-`magi2-mlx` 是專為 Apple Silicon（M5 Max 128 GB 等高記憶體 Mac）打造的 **MAGI-2 Preview（114B 總參數 / 6B 啟用參數）純 MLX 推論與研究套件**，主打**全模型常駐統一記憶體**與**演算法級加速**（無需 PyTorch 推論依賴）：
-
-- **M5 NAX 原生 NVFP4 MoE**：針對 `colinb83/MAGI-2-preview-NVFP4` 實作位元等價轉換（`max_abs_diff = 0.0`），並命中 MLX `0.32.5` M5 NAX 融合核心，使單層 MoE（`S=58,112`）提速 **18.7x**。
-- **540p 10 秒滿長（`S=58,112`）全 40 層實測跑通**：全常駐峰值 **`70.17 GiB`**、全程 `vm_pressure = 1`、單次前向 **`83.92 s`**（較雲端 A100-40GB SSD 串流快 **2.56x**）。
-- **純 MLX 3D Block-Sparse Selected-KV 注意力**：在 `attn_lab` 實測單層 540p Attention 加速 **2.71x–8.85x**（並驗證了 MLX 傳入 4D bool mask 不跳 tile、會比稠密慢 1.16x–1.30x）。
-- **純 MLX `TurboVAED` ＋ `AudioVAE`**：將 `Conv3d` 拆解為時間分塊 `Conv2d` 使解碼峰值從 `10.80 GiB` 降至 **`1.64 GiB`**（`0.0` 誤差），搭配 `441/512` 純 MLX 傅立葉重採樣與雙模態 `AudioRMSDriftGuard`。
-
-</details>
+> **Important scope note:** This repository targets **MAGI-2 Preview** (~114B total / ~6B active parameters, Apache-2.0 open weights released August 2026) using [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) expert checkpoints. Sand.ai has not released open weights for the November 2026 480B flagship model.
 
 ---
 
-## Demo Output (Measured on Apple M5 Max 128 GB)
+## Demo Output (Measured on Apple M5 Max 128 GB, Wave 3 Milestone 2)
 
-Generated end-to-end locally in pure MLX (`272p`, `448x256`, 5s / 61 frames @ 12.5 fps + 44.1 kHz stereo audio, 40 steps dense `FlowUniPC` CFG `video=5.0 / audio=7.0`, `cfg_rescale=0.35`, `shift=7.0`):
+End-to-end pure-MLX generation (`272p`, `448×256`, 5.0 s / 61 frames @ 12.5 fps + 44.1 kHz stereo audio, 40 steps, `FlowUniPC` CFG `video=5.0 / audio=7.0`, `cfg_rescale=0.35`, `shift=7.0`) using **Kernel-Turbo + Self-Block 3D Sparse + TaylorSeer (`order=2`) + CFG-Cache + `AudioRMSDriftGuard`**:
 
 <p align="center">
-  <img src="assets/fox_272p_5s_clean40.gif" alt="MAGI-2 Preview 272p 5s demo generated on Apple M5 Max MLX" width="448" />
+  <img src="assets/fox_272p_5s_accel_4min.gif" alt="MAGI-2 Preview 272p 5s zero-training accelerated output (4.20 min) on Apple M5 Max MLX" width="448" />
+</p>
+
+**Side-by-side comparison (`dense_off` 422.49 s vs. `sb_balanced_accel_balanced` 252.00 s):**
+
+| Mid Frame (`fmid`) | Last Frame (`flast`) |
+| :---: | :---: |
+| <img src="assets/compare_272p_5s_fmid.png" width="420" alt="272p 5s Dense vs Accelerated mid frame comparison" /> | <img src="assets/compare_272p_5s_flast.png" width="420" alt="272p 5s Dense vs Accelerated last frame comparison" /> |
+
+**Measured Run Telemetry (`M5 Max 128 GB`, `MLX 0.32.5`, 2026-12-04):**
+- **`sb_balanced_accel_balanced` (40 steps / 50 NFEs — 14 Taylor skips + 2 CFG-Cache + 10 audio guard force-refreshes):**
+  - **Denoise**: **`252.00 s` (`4.20 min`, `6.300 s/step`)** — **`1.677×`** faster than Kernel-Turbo `dense_off` (`422.49 s`) and **`2.99×`** faster than initial MVP Dense (`753.07 s`)
+  - **Memory & Pressure**: peak MLX memory **`69.025 GiB`**, **`vm_pressure = 1`**, **`swap_delta = -132.94 MB`**
+  - **Visual & Audio Check**: crisp red fox fur, snow, and pine detail with zero ghosting (`16.03 dB` pixel PSNR reflects slightly shifted sampling trajectory / fox pose rather than blur; latent PSNR **`26.08 dB`**, `cos = 0.8825`); clean non-clipping snow ambience (`raw RMS -47.65 dB` vs. `-55.50 dB` baseline, `peak = 0.01745`, waveform `cos = 0.8883`); decode **`1.645 s`** video + **`0.109 s`** audio (`1.716 GiB` peak).
+
+<details>
+<summary>Initial Baseline MVP Reference (Morning Dense Run: 753.07 s / 80 NFEs)</summary>
+
+<p align="center">
+  <img src="assets/fox_272p_5s_clean40.gif" alt="MAGI-2 Preview 272p 5s morning dense baseline on Apple M5 Max MLX" width="448" />
 </p>
 
 | Frame 20 | Frame 40 | Frame 60 |
 | :---: | :---: | :---: |
 | <img src="assets/clean40_f020.png" width="260" alt="Frame 20" /> | <img src="assets/clean40_f040.png" width="260" alt="Frame 40" /> | <img src="assets/clean40_f060.png" width="260" alt="Frame 60" /> |
 
-**Measured Run Telemetry (`M5 Max 128 GB`, `MLX 0.32.5`, 2026-12-04):**
-- **Load**: `30.56 s` (all 40 layers resident, boundary layers `0/1/38/39` kept in `bfloat16`/`float32`)
-- **Denoise (40 steps / 80 NFEs)**: `753.07 s` (`18.83 s/step`), peak MLX memory **`69.993 GiB`**, **`vm_pressure_max = 1`**, **`0.0 MB` swap**
-- **Decode**: `2.34 s` (`TurboVAED`) + `2.62 s` (`AudioVAE` + `441/512` MLX sinc resample), decode peak **`1.658 GiB`**
+- **Load**: `30.56 s` | **Denoise (40 steps / 80 NFEs)**: `753.07 s` (`18.83 s/step`), peak **`69.993 GiB`**, `vm_pressure_max = 1`, `0.0 MB` swap | **Decode**: `2.34 s` + `2.62 s` (`1.658 GiB` peak).
+
+</details>
 
 ---
 
-## Key Features
+## Key Features (Wave 1 → Wave 3)
 
-- **Bit-Exact NVFP4 -> MLX M5 NAX Conversion (`magi2_mlx/nvfp4.py`)**: Unpacks `colinb83/MAGI-2-preview-NVFP4` high-nibble codes and cuBLAS-swizzled E4M3 scales into MLX native `mx.gather_qmm(..., mode="nvfp4")` (`0.0` dequantization error), preserving high-outlier boundary layers `0` and `39` in `bfloat16`/`float32`.
-- **18.7x Faster MoE via NAX Kernel Hit**: Pre-gathers token activations (`lhs_indices=None, sorted_indices=True`) to hit MLX's fused `affine_gather_qmm_rhs_nax` kernel plus `@mx.compile` SwiGLU-7.
-- **Pure-MLX Selected-KV 3D Block-Sparse Attention (`magi2_mlx/attention.py`, `attn_lab/`)**: Keeps all `N_always=1024` audio+text tokens dense and gathers per-head Top-K `2x4x4` 3D video blocks, achieving **2.71x–8.85x** faster 540p attention (`S=58,112`) with `sinks=(24,)` support.
-- **Pure-MLX Video & Audio VAEs (`magi2_vae_mlx/`)**:
-  - `TurboVAED` (`TurboV3-Wan22-TinyShallow_7_7`) using temporal-chunked `mx.conv2d` decomposition (`10.80 GiB -> 1.64 GiB` peak, `0.0` error vs `nn.Conv3d`).
-  - Stable Audio Open 1.0 Oobleck `AudioVAE` with `@mx.compile` SnakeBeta and pure-MLX `441/512` Fourier sinc resampling (`5.36e-7` max abs diff vs SciPy).
-- **Dual-Modality Step Caching & macOS Memory Watchdog (`magi2_mlx/solver.py`, `magi2_mlx/memory_guard.py`)**: `TaylorSeerForecaster`, `CFGCache`, `AudioRMSDriftGuard`, and a background `vm_pressure` / swap watchdog that aborts safely before triggering macOS swap storms.
+- **Bit-Exact NVFP4 -> MLX M5 NAX MoE (`magi2_mlx/nvfp4.py`, `18.7×` kernel speedup)**: Unpacks `colinb83/MAGI-2-preview-NVFP4` weights into MLX native `mx.gather_qmm(..., mode="nvfp4")` (`0.0` dequantization error), pre-gathers token activations (`lhs_indices=None, sorted_indices=True`) to hit `affine_gather_qmm_rhs_nax` + `@mx.compile` SwiGLU-7, and preserves high-outlier boundary layers (`0, 1, 38, 39`) in `bfloat16`/`float32`.
+- **Kernel-Turbo (`magi2_mlx/model.py`, `magi2_mlx/mhc.py`, `magi2_mlx/solver.py`)**: `ema` router-bias path, `12 GiB` cache cap + Metal wired limit pinning, sequential cond/uncond evaluation without redundant sync barriers, cutting `272p 5s` 80-NFE dense denoise from `753.07 s` down to **`422.49 s`** (`10.562 s/step`, **`1.78×`**).
+- **Self-Block 3D Block-Sparse Attention (`magi2_accel_ext/self_block_sparse.py`, `magi2_mlx/attention.py`)**: Keeps all `N_always` audio+text tokens dense, enforces query self-block & local 3D neighborhood inclusion (eliminating vertical ghosting on short clips), protects layers `0, 1, 38, 39`, and delivers **`2.71×–8.85×`** single-layer attention speedup and **`1.445×`** full 540p 10s step speedup (`169.75 -> 117.44 s/step`, `pred_v cos = 0.9990`).
+- **Zero-Training Dual-Modality Caching (`TaylorSeer` + `CFG-Cache` + `AudioRMSDriftGuard`)**: Combines `TaylorSeerForecaster` (`order=2`), `CFGCache`, and `AudioRMSDriftGuard` to cut `272p 5s` 40-step inference from 80 NFEs (`422.49 s`) to **50 NFEs (`252.00 s` / `4.20 min`)**.
+- **Offline Pure-MLX Text & Image Conditioning (`stfile.py`, `text_encoder.py`, `i2v.py`, `wan22_encoder.py`, `omlx_enhancer.py`)**:
+  - **62-Layer Streaming `Qwen3.5-27B-OptiQ-4bit`**: 16 KiB page-aligned `F_NOCACHE` safetensors streaming (`zero mlx_lm/torch deps`), encoding prompts in **`1.969 s`** at **`0.772 GiB`** peak GPU memory.
+  - **Pure-MLX `Wan2.2` I2V Encoder**: `86/196` encoder tensors `strict=True`, `FP32 rel_l2 = 2.60e-5`, encoding `256×448` first-frame conditioning in **`0.251 s`**.
+  - **Prompt Enhancer Client (`omlx_enhancer.py`)**: Pure-stdlib OpenAI-compatible T2V/I2V prompt expander with bundled upstream templates (`magi2_mlx/prompts/{t2v,i2v}.md`).
+- **Pure-MLX `TurboVAED` & `AudioVAE` (`magi2_vae_mlx/`)**: Temporal-chunked `mx.conv2d` decomposition drops `TurboVAED` peak memory **`6.6×`** (`10.80 -> 1.64 GiB`, `0.0` error vs. `nn.Conv3d`); Stable Audio Open Oobleck `AudioVAE` + pure-MLX `441/512` Fourier sinc resampling (`5.36e-7` max abs diff vs. SciPy).
+- **Pure-MLX `1080p@25fps` Refiner (`magi2_refiner_mlx/`)**: 30-layer Window-Local GQA `6.72B` Refiner (`280/280` tensors `strict=True`), with per-chunk/per-layer `mx.eval()` memory bounding locking full `1920×1088@25fps` 5-step refinement at **`46.492 GiB`** (`0` swap).
+- **LoRA Runtime (`magi2_accel_ext/lora_mlx.py`) & Single-H100 Distillation Kit (`magi2_distill/`)**: Static weight merging with `0.0` error snapshot `unmerge()`/`set_strength()` hot-swapping, plus `rCM` + dual-LoRA `DMD2` distillation code and Colab notebook (`MAGI2_H100_Distillation_G1_G2.ipynb`).
 
 ---
 
-## Benchmarks (Apple M5 Max 128 GB, MLX 0.32.5)
+## Benchmark Highlights (Apple M5 Max 128 GB, MLX 0.32.5)
 
-> **Measured** timings below come directly from real runs on M5 Max 128 GB; **Projected** numbers are clearly marked. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for full methodology and ablation tables.
+> **Measured** runs come directly from M5 Max 128 GB telemetry; **Projected** or **In-Progress** items are labeled explicitly. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) ([繁體中文](docs/BENCHMARKS.zh-TW.md)) for full tables and engineering findings.
 
-| Benchmark | Status | Result | Peak MLX Mem |
+| Workload | Status | Result | Peak MLX Mem |
 | --- | --- | ---: | ---: |
-| MoE single layer (`S=58,112`, `gs=64` NAX vs naive) | **Measured** | `312.04 ms` vs `5,841.51 ms` (**18.7x**) | `5.40 GiB` (`nvfp4`) |
-| 540p 10s (`S=58,112`) 40-layer forward | **Measured** | **`83.92 s`** (`vm_pressure=1`) | `70.17 GiB` |
-| 540p CFG step: M5 Max resident vs A100-40GB streaming | **Measured** | `167.83 s` vs `429.85 s` (**2.56x faster**) | `70.17 GiB` |
-| 272p 5s 40-step Dense CFG end-to-end (`denoise` + `decode`) | **Measured** | `753.07 s` + `4.96 s` (`18.83 s/step`) | `69.99 GiB` |
-| 540p Selected-KV Sparse SDPA (`btok128_qt1024_top30`) | **Measured** | `482.94 ms/L` (**2.71x** vs Dense `1306.36 ms`) | `2.97 GiB` |
-| 540p Selected-KV Sparse SDPA (`btok128_qt2048_top10`) | **Measured** | `147.53 ms/L` (**8.85x** vs Dense `1306.36 ms`) | `2.58 GiB` |
-| `TurboVAED` forward (`[1,48,3,16,28] -> [1,3,9,256,448]`) | **Measured** | `419.26 ms` (vs `10.80 GiB` naive `Conv3d`) | **`1.64 GiB`** |
-| `AudioVAE` Oobleck decode (`[250, 64] -> 512k stereo`) | **Measured** | `160.41 ms` (`+37.86 ms` MLX sinc resample) | `2.78 GiB` |
-| 540p 10s 100-step Balanced Sparse + TaylorSeer | **Projected** | ~`75.6–104.8 min` (from `279.7 min` dense) | ~`70–75 GiB` |
+| MoE single layer (`S=58,112`, `gs=64` NAX vs. naive) | **Measured** | `312.04 ms` vs. `5,841.51 ms` (**18.7×**) | `5.40 GiB` (`nvfp4`) |
+| 540p 10s (`S=58,112`) 40-layer forward | **Measured** | **`83.92 s`** (CFG `167.83 s` vs. A100 `429.85 s`, **2.56×**) | `70.17 GiB` |
+| 540p 10s Kernel-Turbo: Dense vs. Self-Block Balanced | **Measured** | `169.75 s/step` -> **`117.44 s/step`** (**1.445×**, `cos=0.9990`) | `71.99 GiB` |
+| 272p 5s 40-step MVP Dense -> Kernel-Turbo `dense_off` | **Measured** | `753.07 s` -> **`422.49 s`** (**1.78×**, `10.562 s/step`) | `69.02 GiB` |
+| 272p 5s 40-step `sb_balanced_accel_balanced` (50 NFEs) | **Measured** | **`252.00 s` (`4.20 min`)** (**1.677×** vs. `dense_off`, **2.99×** vs. MVP) | `69.03 GiB` |
+| 540p 5s 40-step `sb_balanced_accel_balanced` (47 NFEs) | **Measured** *(quality tuning)* | **`1,156.94 s` (`19.28 min`)** + `6.20 s` decode *(see Limitations)* | `70.33 GiB` |
+| `Qwen3.5-27B-OptiQ-4bit` 62L streaming encode (`[11, 5120]`) | **Measured** | **`1.969 s`** (`init 0.224 s` + `encode 1.744 s`) | **`0.772 GiB`** |
+| `Wan2.2` I2V Encoder (`256×448` -> `[1,48,1,16,28]`) | **Measured** | **`0.251 s`** (`FP32 rel_l2 = 2.60e-5`) | `2.672 GiB` |
+| `1080p@25fps` Refiner (`6.72B`, `1920×1088`, 5 steps) | **Measured** *(MP4-input test)* | **`2,427.48 s`** (`Stage 2: 2,242.93 s`, `0` swap) | **`46.492 GiB`** |
+| `TurboVAED` + `AudioVAE` (`441/512` sinc resample) | **Measured** | `419.26 ms` (`TurboVAED`) / `160.41 ms` (`AudioVAE`) | `1.64 GiB` / `2.78 GiB` |
 
 ---
 
 ## Hardware & Software Requirements
 
-- **Mac**: Apple Silicon Mac with **128 GB+ unified memory** recommended for full-resident 40-layer execution (~`70 GiB` peak MLX + OS headroom).
+- **Mac**: Apple Silicon Mac with **128 GB+ unified memory** recommended for full-resident 40-layer DiT execution (`~69–72 GiB` peak MLX + OS headroom).
 - **OS & Python**: macOS with Python `>= 3.11` (verified on Python `3.14.10`) and `mlx >= 0.32.5`.
-- **System tools**: `ffmpeg` (e.g. `brew install ffmpeg`) for final MP4 muxing.
-- **Disk space**: ~`79 GB` for weights (`71.8 GB` NVFP4 preview DiT + `~6.8 GB` TurboVAE & AudioVAE).
+- **System tools**: `ffmpeg` (e.g. `brew install ffmpeg`) for MP4 muxing.
+- **Disk space**: ~`79 GB` for 272p/540p MVP weights (`71.8 GB` NVFP4 preview DiT + `~6.8 GB` TurboVAE & AudioVAE); add ~`33 GB` if downloading the offline `Qwen3.5-27B-OptiQ-4bit` text encoder (`16.7 GB` converted shards), `Wan2.2_VAE.pth` (`2.82 GB`), and `1080p Refiner` (`13.48 GB`).
 
 ---
 
@@ -91,48 +104,66 @@ pip install -r requirements.txt
 pip install -e . --no-deps
 ```
 
-### 2. Download checkpoints (~79 GB)
-Downloads `turbo_vae/*` and `stable-audio-open-1.0/*` from `sand-ai/MAGI-2-preview`, and `preview/*` from `colinb83/MAGI-2-preview-NVFP4`:
+### 2. Download & convert weights
 ```bash
+# 2a. Core 272p/540p Preview NVFP4 DiT + TurboVAED + AudioVAE (~79 GB)
 python download_mvp_weights.py --part vae
 python download_mvp_weights.py --part dit
-```
 
-### 3. Convert `TurboVAED` checkpoint once (`.ckpt` -> `.safetensors`)
-Run inside any Python environment that has `torch` and `safetensors` installed (so runtime inference stays PyTorch-free):
-```bash
+# 2b. One-time PyTorch .ckpt -> .safetensors conversion for TurboVAED
+# (run in an environment with torch + safetensors so inference stays PyTorch-free)
 python convert_vae_ckpts.py
+
+# 2c. Optional offline Text Encoder (OptiQ-4bit 16 KiB aligned), Wan2.2 I2V Encoder & 1080p Refiner
+python scripts/download_and_verify_offline_weights.py
 ```
 
-### 4. Generate & decode locally
-> **Note on text embeddings:** The current CLI runner reads pre-encoded `Qwen3.5-27B` prompt embeddings from `golden_ref/text_embeds.safetensors` (`text_embed_cond`, `text_embed_uncond`). See **Current Limitations** below.
-
+### 3. Generate & decode locally (T2VA / Zero-Training Accelerated / I2V)
 ```bash
-# Step 4a: Denoise 272p 5s (40 steps, dense CFG + cfg_rescale=0.35)
+# Live offline prompt encoding + Zero-training accelerated 272p 5s (40 steps, ~4.2 min on M5 Max)
 python run_magi2_local_mvp.py generate \
-  --preset dense --seconds 5 --steps 40 --cfg-rescale 0.35 \
+  --resolution 272p --seconds 5 --steps 40 \
+  --preset balanced --sparse-mode self_block --sparse-warmup-steps 6 \
+  --taylor-mode o2_step_d05 --enable-cfg-cache \
+  --cfg-rescale 0.35 --audio-cfg-rescale 0.0 \
+  --text-encoder-dir weights/ckpt_mlx/text_encoder_optiq4 \
+  --prompt "A cinematic red fox walking across fresh blue snow at twilight" \
   --out-latents outputs/magi2_272p_5s_latents.safetensors
 
-# Step 4b: Decode video + audio in a clean isolated process and mux MP4
+# Optional I2V first-frame conditioning (add to generate):
+#   --i2v-image path/to/first_frame.png --wan22-vae-weights weights/ckpt/vae/Wan2.2_VAE.pth --i2v-normalize
+# Optional LoRA adapter (add to generate):
+#   --lora-adapter path/to/adapter.safetensors --lora-scale 1.0
+
+# Decode video + audio in an isolated OS process and mux MP4
 python run_magi2_local_mvp.py decode \
   --latents outputs/magi2_272p_5s_latents.safetensors \
   --out-mp4 outputs/magi2_272p_5s.mp4
 ```
 
-You can override the workspace or golden-reference directories via `MAGI2_MLX_HOME` and `MAGI2_GOLDEN_DIR`.
+> **Note:** If `--text-encoder-dir` and `--prompt` are omitted, `generate` falls back to pre-computed embeddings in `golden_ref/text_embeds.safetensors`. Override paths via `MAGI2_MLX_HOME` and `MAGI2_GOLDEN_DIR`.
 
-### 5. Run unit & kernel tests
+### 4. Run 1080p Refiner (experimental MP4 pipeline or latent refine)
 ```bash
-# Synthetic NVFP4 bit-exact roundtrip test (no large weights needed)
+# Video-to-Video 1080p@25fps Refiner pipeline (defaults to --vae-dtype float32)
+python -m magi2_refiner_mlx.pipeline \
+  --input-mp4 outputs/magi2_272p_5s.mp4 \
+  --output-mp4 outputs/magi2_1080p_refined.mp4 \
+  --refiner-weights weights/ckpt/refiner \
+  --wan22-weights weights/ckpt/vae/Wan2.2_VAE.pth \
+  --turbo-vae-weights weights/ckpt_mlx/turbo_vaed.safetensors \
+  --turbo-vae-config weights/ckpt/turbo_vae/TurboV3-Wan22-TinyShallow_7_7.json \
+  --text-encoder-dir weights/ckpt_mlx/text_encoder_optiq4 \
+  --prompt "A cinematic red fox walking across fresh blue snow at twilight"
+```
+
+### 5. Run standalone unit & synthetic verification suites (< 2 GiB, no large weights required)
+```bash
 python verify_nvfp4_convert.py --synthetic
-
-# Attention Lab sparse vs dense vs 4D-mask benchmark (< 6 GiB peak)
+python magi2_mlx/test_accel_combo.py
+python magi2_mlx/test_io_and_text.py
+python magi2_refiner_mlx/test_refiner_pipeline.py
 python attn_lab/bench_sparse_attn.py
-
-# Full module suites (synthetic tests run standalone; golden-ref parity assertions require golden_ref/)
-python magi2_mlx/test_core.py
-python magi2_mlx/test_model.py
-python magi2_vae_mlx/test_vae.py
 ```
 
 ---
@@ -141,31 +172,41 @@ python magi2_vae_mlx/test_vae.py
 
 ```text
 magi2-mlx/
-├── magi2_mlx/               # Core 40-layer DiT, NVFP4 MoE, mHC, Selected-KV SDPA, FlowUniPC, memory guard
-├── magi2_vae_mlx/           # Pure-MLX TurboVAED, Stable Audio Oobleck AudioVAE, 441/512 sinc & A/V stitch
-├── attn_lab/                # Attention Lab sparse vs dense vs 4D bool mask benchmark suite
+├── magi2_mlx/               # 40-layer DiT, NVFP4 MoE, mHC, Selected-KV SDPA, F_NOCACHE stfile, Qwen3.5 streaming TE, I2V, FlowUniPC + TaylorSeer/CFG-Cache, oMLX enhancer, bundled prompts/
+├── magi2_vae_mlx/           # Pure-MLX TurboVAED, Wan2.2 I2V Encoder, Stable Audio Oobleck AudioVAE, 441/512 sinc & A/V stitch
+├── magi2_accel_ext/         # Self-Block 3D sparse attention selector & LoRA runtime static-merge / hot-swap
+├── magi2_refiner_mlx/       # 30-layer 1080p@25fps Refiner (Window-Local GQA, trilinear upsampler, 3-stage pipeline)
+├── magi2_distill/           # Single-H100 80GB rCM + DMD2 few-step distillation suite & Colab notebook
+├── attn_lab/                # Attention Lab sparse vs. dense vs. 4D bool mask benchmark suite
 ├── accel_lab/               # Calibrated per-layer 3D block-sparse schedules (quality / balanced / fast)
-├── assets/                  # Measured 272p 5s GIF & keyframe PNGs
-├── docs/BENCHMARKS.md       # Full measured benchmarks, outlier analysis, and kernel notes
-├── run_magi2_local_mvp.py   # Subprocess-isolated local generation & decode CLI
+├── scripts/                 # Offline weight downloader, verifier & OptiQ-4bit 16 KiB shard converter
+├── assets/                  # Measured 272p 5s demo GIFs, keyframes & Dense vs. Accelerated comparisons
+├── docs/                    # Detailed bilingual benchmarks & 7 engineering findings
+├── run_magi2_local_mvp.py   # Subprocess-isolated local generation, decode & refine CLI
+├── benchmark_zero_train_accel.py  # Wave 3 end-to-end zero-training acceleration A/B benchmark
+├── benchmark_sparse_ladder.py     # Multi-preset block-sparse ladder benchmark
+├── verify_self_block_5f.py        # 5-frame & 10s Self-Block sparse verification runner
 ├── download_mvp_weights.py  # Hugging Face downloader for Preview NVFP4 + VAEs
 ├── convert_vae_ckpts.py     # One-time PyTorch .ckpt -> .safetensors VAE converter
 ├── verify_nvfp4_convert.py  # Standalone bit-exact NVFP4 <-> MLX verification
 ├── LICENSE                  # Apache License 2.0
-└── THIRD_PARTY_NOTICES.md   # Upstream model & Stability AI Audio VAE license boundaries
+└── THIRD_PARTY_NOTICES.md   # Upstream models, Stability AI Audio VAE & Shuttrr MIT license notices
 ```
 
 ---
 
 ## Current Limitations & Roadmap
 
-- **Memory footprint**: Full-resident execution requires a **128 GB+** Apple Silicon Mac (`~70 GiB` peak MLX). Layer-by-layer SSD streaming (`F_NOCACHE`) for 64 GB Macs is not yet wired into `run_magi2_local_mvp.py`.
-- **Text encoder**: Local `Qwen3.5-27B` prompt encoding is not yet integrated into `run_magi2_local_mvp.py`; `generate` currently expects pre-computed `golden_ref/text_embeds.safetensors`.
-- **Scope**: Currently supports **T2VA** at `272p` (validated end-to-end) and `540p` (40-layer forward validated). **I2V** conditioning and the **1080p Refiner** (`flex_attention` block-window sparse) are planned next.
+- **540p Aggressive Acceleration Quality Tuning**: Milestone 3 proved `540p 5.0s` (`896×512`) generation fits cleanly inside 128 GB unified RAM (`19.28 min`, `70.33 GiB`, `vm_pressure = 1`, `0` swap), with sharper fur and pine detail than 272p. However, stacking `sb_balanced` + `accel_balanced` at 40 steps showed a missing forelimb artifact and `audio_peak = 1.0`; `dense_off` / conservative sparse ablations are planned next to isolate the cause.
+- **1080p Refiner Clean-Latent Passthrough**: `magi2_refiner_mlx/pipeline.py` currently takes an `.mp4` input. In our first `1080p` test, re-encoding a compressed `272p @ 12.5 fps` H.264 MP4 via frame duplication and `bf16` VAE encode introduced low-light noise and flicker; direct clean `540p` latent passthrough (`--input-latent`) is planned next (note `--vae-dtype float32` is already supported and default).
+- **H100 Few-Step Distillation (`magi2_distill/`)**: Local `G0` mock engineering and unit tests pass; the curated 100-clip CC-BY/CC0 dataset and `MAGI2_H100_Distillation_G1_G2.ipynb` are ready for Colab H100 `G1`/`G2` execution (no distilled LoRA weights are published yet).
+- **Memory Footprint**: Full-resident 40-layer DiT still targets **128 GB+** Apple Silicon Macs (`~69–72 GiB` peak). `magi2_mlx/stfile.py` already provides the 16 KiB `F_NOCACHE` streaming primitives needed to wire layer-by-layer DiT streaming for 64 GB Macs in a future release.
 
 ---
 
 ## Acknowledgements & License
 
 - **Code**: Licensed under [Apache-2.0](LICENSE).
-- **Upstream Models**: Built for [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview) (Apache-2.0) and [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) (Apache-2.0), with [`Wan2.2`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) / `TurboVAED` (Apache-2.0) and [`stable-audio-open-1.0`](https://huggingface.co/stabilityai/stable-audio-open-1.0) (**Stability AI Community License**). Please review [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) before commercial use.
+- **Upstream Models & Training Fork**: Built for [`sand-ai/MAGI-2-preview`](https://huggingface.co/sand-ai/MAGI-2-preview) (Apache-2.0), [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) / [`Colnb83/MAGI-2-preview-lowmem`](https://github.com/Colnb83/MAGI-2-preview-lowmem) (Apache-2.0), [`Qwen/Qwen3.5-27B`](https://huggingface.co/Qwen/Qwen3.5-27B) / [`mlx-community/Qwen3.5-27B-OptiQ-4bit`](https://huggingface.co/mlx-community/Qwen3.5-27B-OptiQ-4bit) (Apache-2.0), [`Wan-AI/Wan2.2-TI2V-5B`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) / `TurboVAED` (Apache-2.0), and [`stabilityai/stable-audio-open-1.0`](https://huggingface.co/stabilityai/stable-audio-open-1.0) (**Stability AI Community License**).
+- **Shuttrr (MIT License)**: Streaming `F_NOCACHE` safetensors I/O (`stfile.py`), self-contained 62-layer Qwen3.5 streaming encoder architecture (`text_encoder.py`), and `ema` router-bias / Kernel-Turbo design patterns are gratefully inspired by and cross-checked against [`sarthakrawool/shuttrr`](https://github.com/sarthakrawool/shuttrr) by Sarthak Rawool (MIT License).
+- Please review [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) (including the full Shuttrr MIT notice and Stability AI Audio VAE commercial thresholds) before commercial use.

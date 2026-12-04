@@ -9,10 +9,38 @@ from .attention import (
     apply_3d_rope,
     block_sparse_selected_kv_sdpa,
     build_3d_rope_freqs,
+    gate_attn_output,
     make_synthetic_attention,
     split_packed_rope,
 )
 from .config import LAYOUT_272P, LAYOUT_540P, Magi2Config, TokenLayout
+from .i2v import (
+    I2VConditioner,
+    I2VSpec,
+    denormalize_wan22_latent,
+    normalize_wan22_latent,
+)
+from .prompt import (
+    DEFAULT_NEGATIVE_PROMPT,
+    json_to_compact_markdown,
+    normalize_prompt,
+)
+from .stfile import (
+    LayerSource,
+    MixedLayerSource,
+    ResidentLayerSource,
+    StreamedLayerSource,
+    convert_colinb83_to_aligned_layers,
+    drop_cache,
+    iter_nocache,
+    load_nocache,
+    read_rows_nocache,
+    write_aligned,
+)
+from .text_encoder import (
+    Qwen35StreamingEncoder,
+    convert_qwen35_text_encoder,
+)
 from .loader import (
     KeyCoverageAudit,
     SafetensorsStreamReader,
@@ -186,4 +214,24 @@ __all__ = [
     "combine_cfg",
     "combine_cfg_pair",
     "precalculate_cfg",
+    "gate_attn_output",
+    "I2VConditioner",
+    "I2VSpec",
+    "denormalize_wan22_latent",
+    "normalize_wan22_latent",
+    "DEFAULT_NEGATIVE_PROMPT",
+    "json_to_compact_markdown",
+    "normalize_prompt",
+    "LayerSource",
+    "MixedLayerSource",
+    "ResidentLayerSource",
+    "StreamedLayerSource",
+    "convert_colinb83_to_aligned_layers",
+    "drop_cache",
+    "iter_nocache",
+    "load_nocache",
+    "read_rows_nocache",
+    "write_aligned",
+    "Qwen35StreamingEncoder",
+    "convert_qwen35_text_encoder",
 ]

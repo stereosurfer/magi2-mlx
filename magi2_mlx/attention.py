@@ -82,6 +82,33 @@ def build_3d_rope_freqs(
     return mx.cos(angles).astype(dtype), mx.sin(angles).astype(dtype)
 
 
+@mx.compile
+def _rope_non_interleaved(
+    x1: mx.array,
+    x2: mx.array,
+    c: mx.array,
+    s: mx.array,
+) -> mx.array:
+    """Compiled non-interleaved 3D RoPE rotation in float32, returning x1.dtype."""
+    x1f = x1.astype(mx.float32)
+    x2f = x2.astype(mx.float32)
+    cf = c.astype(mx.float32)
+    sf = s.astype(mx.float32)
+    o1 = x1f * cf - x2f * sf
+    o2 = x2f * cf + x1f * sf
+    rotated = mx.concatenate([o1, o2], axis=-1)
+    return rotated if x1.dtype == mx.float32 else rotated.astype(x1.dtype)
+
+
+@mx.compile
+def gate_attn_output(attn_out: mx.array, g: mx.array) -> mx.array:
+    """Compiled per-head sigmoid output gate: (attn_out * sigmoid(g)[:, :, None]).astype(attn_out.dtype)."""
+    g_sig = mx.sigmoid(g.astype(mx.float32))
+    g_exp = g_sig[:, :, None] if g.ndim == 2 else g_sig[..., None]
+    out = attn_out.astype(mx.float32) * g_exp
+    return out if attn_out.dtype == mx.float32 else out.astype(attn_out.dtype)
+
+
 def apply_3d_rope(
     x: mx.array,
     rope_cos: mx.array,
@@ -109,20 +136,19 @@ def apply_3d_rope(
     if rot_dim > D:
         raise ValueError(f"RoPE rot_dim={rot_dim} exceeds head_dim D={D}")
 
-    cos = cos.astype(x.dtype)
-    sin = sin.astype(x.dtype)
-
-    x_rot = x[..., :rot_dim]
     if interleaved:
+        cos_d = cos.astype(x.dtype)
+        sin_d = sin.astype(x.dtype)
+        x_rot = x[..., :rot_dim]
         x_even = x_rot[..., 0::2]
         x_odd = x_rot[..., 1::2]
-        out_even = x_even * cos - x_odd * sin
-        out_odd = x_odd * cos + x_even * sin
+        out_even = x_even * cos_d - x_odd * sin_d
+        out_odd = x_odd * cos_d + x_even * sin_d
         rotated = mx.stack([out_even, out_odd], axis=-1).reshape(B, S, H, rot_dim)
     else:
-        x1 = x_rot[..., :R]
-        x2 = x_rot[..., R:]
-        rotated = mx.concatenate([x1 * cos - x2 * sin, x2 * cos + x1 * sin], axis=-1)
+        x1 = x[..., :R]
+        x2 = x[..., R:rot_dim]
+        rotated = _rope_non_interleaved(x1, x2, cos, sin)
 
     if rot_dim == D:
         return rotated
@@ -619,7 +645,7 @@ class Magi2SelfAttention:
             raise ValueError(f"Expected dim={self.dim}, got {dim}")
 
         xn = rms_norm(x_in, self.norm_w, self.rms_norm_eps) if self.norm_w is not None else x_in
-        g = mx.sigmoid(mx.matmul(xn, self.w_g.T))  # [B, S, H]
+        g_logits = mx.matmul(xn, self.w_g.T)  # [B, S, H]
         qkv = mx.matmul(xn, self.w_qkv.T)
         q, k, v = mx.split(qkv, 3, axis=-1)
 
@@ -649,7 +675,7 @@ class Magi2SelfAttention:
             num_text_tokens=num_text_tokens,
         )
         # Apply per-head sigmoid gate and output projection
-        gated = attn_out.transpose(0, 2, 1, 3) * g[:, :, :, None]
+        gated = gate_attn_output(attn_out.transpose(0, 2, 1, 3), g_logits)
         out = mx.matmul(gated.reshape(B, S, self.dim), self.w_proj.T)
         return out[0] if squeeze_batch else out
 

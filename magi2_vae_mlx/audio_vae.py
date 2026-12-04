@@ -407,6 +407,7 @@ class OobleckDecoder(nn.Module):
                 TanhModule() if final_tanh else IdentityModule(),
             ]
         )
+        self.downsampling_ratio = math.prod(int(s) for s in strides)
         self.layers = layers
 
     def __call__(self, x: mx.array) -> mx.array:
@@ -415,6 +416,41 @@ class OobleckDecoder(nn.Module):
             if x.shape[1] >= 16_000:
                 mx.eval(x)
         return x
+
+    def decode_chunked(
+        self,
+        z: mx.array,
+        *,
+        chunk: int = 64,
+        halo: int = 24,
+    ) -> mx.array:
+        """Decode ``[B, L, C]`` latents using fixed-width overlapping sliding windows."""
+        if chunk <= 0:
+            raise ValueError(f"chunk must be positive, got {chunk}")
+        if halo < 0:
+            raise ValueError(f"halo must be non-negative, got {halo}")
+        L = int(z.shape[1])
+        win = min(L, int(chunk) + 2 * int(halo))
+        if L <= win:
+            out = self(z)
+            mx.eval(out)
+            return out
+
+        ratio = self.downsampling_ratio
+        pieces: list[mx.array] = []
+        for s0 in range(0, L, chunk):
+            s1 = min(s0 + chunk, L)
+            a0 = min(max(0, s0 - halo), L - win)
+            a1 = a0 + win
+            w_out = self(z[:, a0:a1, :])
+            crop0 = (s0 - a0) * ratio
+            crop1 = (s1 - a0) * ratio
+            part = w_out[:, crop0:crop1, :]
+            mx.eval(part)
+            pieces.append(part)
+        out = pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=1)
+        mx.eval(out)
+        return out
 
 
 class AudioAutoencoder(nn.Module):
@@ -502,6 +538,23 @@ class AudioAutoencoder(nn.Module):
             decoded = mx.tanh(decoded)
         return decoded.transpose(0, 2, 1) if channels_first else decoded
 
+    def decode_chunked(
+        self,
+        z: mx.array,
+        *,
+        skip_bottleneck: bool = False,
+        channels_first: bool = True,
+        chunk: int = 64,
+        halo: int = 24,
+    ) -> mx.array:
+        x_nlc = z.transpose(0, 2, 1) if channels_first else z
+        if self.bottleneck is not None and not skip_bottleneck:
+            x_nlc = self.bottleneck.decode(x_nlc)
+        decoded = self.decoder.decode_chunked(x_nlc, chunk=chunk, halo=halo)
+        if self.soft_clip:
+            decoded = mx.tanh(decoded)
+        return decoded.transpose(0, 2, 1) if channels_first else decoded
+
     def __call__(self, latents: mx.array, **kwargs: Any) -> mx.array:
         return self.decode(latents, **kwargs)
 
@@ -555,17 +608,12 @@ class AudioVAE(nn.Module):
     ) -> "AudioVAE":
         return cls(AudioVAEConfig.from_model_config(config_or_path), include_encoder=include_encoder)
 
-    def decode(
+    def _prepare_latents_nlc(
         self,
         latents: mx.array,
         *,
         input_layout: Literal["auto", "lc", "bcl", "blc"] = "auto",
     ) -> mx.array:
-        """Decode audio latents ``[250, 64]`` -> ``[1, 2, 512000]``.
-
-        Also accepts PyTorch-style ``[B, 64, L]`` or NLC ``[B, L, 64]`` (when ``L != 64``
-        or explicitly selected via ``input_layout``).
-        """
         if latents.ndim == 2:
             # MAGI-2 DiT output / z_aud_f32 shape: [L_lat, 64] = [250, 64]
             x_nlc = latents[None, :, :]
@@ -581,8 +629,39 @@ class AudioVAE(nn.Module):
 
         mean = self.rescale_mean.reshape(1, 1, -1).astype(x_nlc.dtype)
         std = self.rescale_std.reshape(1, 1, -1).astype(x_nlc.dtype)
-        x_nlc = x_nlc * std + mean
+        return x_nlc * std + mean
+
+    def decode(
+        self,
+        latents: mx.array,
+        *,
+        input_layout: Literal["auto", "lc", "bcl", "blc"] = "auto",
+    ) -> mx.array:
+        """Decode audio latents ``[250, 64]`` -> ``[1, 2, 512000]``.
+
+        Also accepts PyTorch-style ``[B, 64, L]`` or NLC ``[B, L, 64]`` (when ``L != 64``
+        or explicitly selected via ``input_layout``).
+        """
+        x_nlc = self._prepare_latents_nlc(latents, input_layout=input_layout)
         wav_nlc = self.vae_model.decode(x_nlc, channels_first=False)
+        return wav_nlc.transpose(0, 2, 1)
+
+    def decode_chunked(
+        self,
+        z: mx.array,
+        *,
+        chunk: int = 64,
+        halo: int = 24,
+        input_layout: Literal["auto", "lc", "bcl", "blc"] = "auto",
+    ) -> mx.array:
+        """Decode audio latents ``[250, 64]`` -> ``[1, 2, 512000]`` via sliding windows."""
+        x_nlc = self._prepare_latents_nlc(z, input_layout=input_layout)
+        wav_nlc = self.vae_model.decode_chunked(
+            x_nlc,
+            channels_first=False,
+            chunk=chunk,
+            halo=halo,
+        )
         return wav_nlc.transpose(0, 2, 1)
 
     def decode_and_resample(
@@ -591,9 +670,15 @@ class AudioVAE(nn.Module):
         time_stretching: float = 441.0 / 512.0,
         *,
         backend: str = "mlx",
+        chunk: int = 0,
+        halo: int = 24,
     ) -> np.ndarray:
         """Decode ``[250, 64]`` -> ``[1, 2, 512000]`` and resample -> ``[441000, 2]``."""
-        wav = self.decode(latents)
+        wav = (
+            self.decode_chunked(latents, chunk=chunk, halo=halo)
+            if chunk > 0
+            else self.decode(latents)
+        )
         if wav.shape[0] != 1:
             raise ValueError(f"decode_and_resample expects batch=1, got {wav.shape}")
         wav_lc = wav[0].transpose(1, 0)  # [512000, 2]

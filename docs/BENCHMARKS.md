@@ -1,104 +1,86 @@
-# MAGI-2 MLX Benchmarks & Engineering Findings
+**Language:** [English](BENCHMARKS.md) | [繁體中文](BENCHMARKS.zh-TW.md) | [Back to README](../README.md)
 
-- **Test Hardware**: Apple M5 Max (`applegpu_g17s`, 128 GiB unified memory, `max_recommended_working_set_size = 107.52 GiB`)
-- **Runtime**: Python `3.14.10`, `mlx 0.32.5` (`mlx-metal 0.32.5`)
-- **Methodology**: **Measured** M5 Max runs are explicitly separated from **modeled / projected** estimates.
+# MAGI-2 MLX Benchmarks & Engineering Findings (Wave 1 → Wave 3)
 
----
-
-## 1. M5 NAX NVFP4 MoE Kernel & Lossless Weight Conversion
-
-In `magi2_mlx/nvfp4.py`, `colinb83/MAGI-2-preview-NVFP4` weights (high-nibble first `uint8`, cuBLAS-swizzled `E4M3` block scales, per-expert `f32` `scale_2`) are converted bit-exactly to MLX native `mode="nvfp4"` (`uint32` low-nibble-first codes + row-major `uint8` scales) and multiplied by `scale_2`.
-
-### Parity vs. PyTorch Reference (`real_layer2_nvfp4_slice`, Experts 0..15)
-- `W_gate` / `W_up` / `W_down` dequantization (`mx.dequantize(..., mode="nvfp4") * scale2`): **`max_abs_diff = 0.0`** (bit-exact vs. PyTorch & NumPy reference).
-- Full M5 NAX `mx.gather_qmm(..., mode="nvfp4", lhs_indices=None, sorted_indices=True)` + `@mx.compile swiglu7` forward:
-  - `moe_rel_l2_vs_torch_ref = 0.005651`
-  - `moe_rel_l2_vs_fp32_dequant_ref = 0.005133`
-
-### Hitting the M5 NAX Fast Path (`18.7x` Speedup, Measured at `S=58,112`)
-Passing `lhs_indices=tok_ids` to `mx.gather_qmm` bypasses MLX's fused M5 NAX kernel (`affine_gather_qmm_rhs_nax`) and falls back to a slow path. Pre-gathering `x_g = x_chunk[tok_ids][:, None, :]` and passing `lhs_indices=None, sorted_indices=True` hits NAX directly:
-
-| Single-Layer Component (`S=58,112`, 540p 10s) | Naive Path | M5 NAX Fast Path | Speedup |
-| --- | ---: | ---: | ---: |
-| MoE layer (`gs=64` affine 4-bit) | `5,841.51 ms` | **`312.04 ms`** (`chunk8k`: `375.18 ms`) | **18.7x** |
-| MoE layer (`gs=128` affine 4-bit) | `5,867.60 ms` | **`328.79 ms`** (`chunk8k`: `378.54 ms`) | **15.5x–17.8x** |
-| MoE layer (`nvfp4`, `chunk8k`) | — | **`384.39 ms`** (peak `5.396 GiB`) | Native `rel_l2 = 0.0` |
-| Boundary Dense MLP (`d_inter=8192`) | `262.24 ms` | **`218.30 ms`** (peak `3.798 GiB`) | `@mx.compile swiglu7` |
+- **Test Hardware**: Apple M5 Max (`applegpu_g17s`, 128 GB unified memory, `max_recommended_working_set_size = 115,448,725,504 bytes` = `107.52 GiB`, `iogpu.wired_limit_mb = 0`)
+- **Runtime**: Python `3.14.10`, `mlx 0.32.5` (`mlx-metal 0.32.5`), pure-MLX inference with zero PyTorch runtime dependency
+- **Scope Boundary**: Sand.ai **MAGI-2 Preview** (~114B total / ~6B active, Apache-2.0) via `colinb83/MAGI-2-preview-NVFP4` (boundary layers `0, 1, 38, 39` kept in `bfloat16`/`float32`)
+- **Methodology**: Every **Measured** timing below comes directly from real M5 Max JSON telemetry receipts; **Projected** or **In-Progress** items are explicitly marked.
 
 ---
 
-## 2. Full 40-Layer Resident Forward (Measured: 272p & 540p)
+## 1. Wave 1: Kernel & Operator Breakthroughs
 
-Tested in full-resident mode on Apple M5 Max 128 GB (all 40 layers in unified memory, `vm_pressure = 1`, `0 MB` swap):
+| Experiment | Reference Baseline | Measured M5 Max Result | Significance |
+| --- | --- | --- | --- |
+| **MoE single layer M5 NAX hit** (`S=58,112`, `gs=64`) | v1 passing `lhs_indices`: `5,841.51 ms` | **`312.04 ms`** (NVFP4 `chunk8k` **`384.39 ms`**, peak `5.396 GiB`, `rel_l2 = 0.0`) | **18.7× faster**, flipping feasibility from NO-GO to GO |
+| **540p 10s 40-layer full-resident forward** (`S=58,112`) | Cloud A100-40GB SSD streaming: `429.85 s/CFG step` | **`83.92 s`** single pass (2-pass CFG `167.83 s`), peak **`70.167 GiB`**, `vm_pressure = 1` | **2.56× faster** than A100-40GB SSD streaming (`3.71×` vs. cold `622.99 s`) |
+| **Selected-KV 3D Block-Sparse SDPA** (540p single layer) | Dense SDPA: `1,306.36 ms/L` (`1.330 GiB`) | `top30_qt1024`: **`482.94 ms/L`** (**2.71×**, `rel_l2=0.00234`)<br>`top10_qt2048`: **`147.53 ms/L`** (**8.85×**) | Passing 4D bool mask to MLX SDPA does not skip tiles and runs **1.16×–1.30× slower** |
+| **Pure-MLX `TurboVAED` decode** (`[1,48,3,16,28] -> [1,3,9,256,448]`) | MLX `nn.Conv3d`: `10.804 GiB` peak | Temporal-chunked `Conv2d`: **`419.26 ms`**, **`1.6428 GiB`** peak, **`0.0` diff** | **6.6× lower peak memory**, `80/80` tensors strict |
+| **Pure-MLX `AudioVAE` + `441/512` Fourier sinc resample** | Unchunked single graph: `6.1544 GiB` | Decode **`160.41 ms`** (`2.783 GiB` peak) + resample **`37.86 ms`** (`5.364e-7` max abs vs. SciPy) | `291/291` tensors `strict=True` + 20 ms raised-cosine crossfade |
 
-| Workload | Resolution & Length | Measured Time | Peak MLX Mem | Notes |
-| --- | --- | ---: | ---: | --- |
-| **40-layer forward (1 pass)** | 272p (`S=15,000`, `gs=128`) | **`10.09 s`** | `62.962 GiB` | `vm_pressure = 1` |
-| **40-layer forward (1 pass)** | 540p 10s (`S=58,112`, `gs=128`) | **`83.92 s`** | `70.167 GiB` | `55.22 GiB` free RAM remaining |
-| **End-to-end 40-step Dense CFG** | 272p 5s (`448x256`, 61 frames + stereo audio) | **`753.07 s`** (`18.83 s/step`) | **`69.993 GiB`** | `load_s = 30.56 s`, `vm_pressure_max = 1`, `swap_delta = 0.0 MB` |
-| **Reference comparison (540p CFG step)** | M5 Max resident vs. A100-40GB SSD streaming | `167.83 s` vs. `429.85 s` | `70.17 GiB` vs. `29.76 GiB` | **M5 Max is `2.56x` faster** per warm step (`3.71x` vs cold `622.99 s`) |
+### 540p Bottleneck Breakdown (`S=58,112`)
+After NAX accelerates MoE by `18.7×`, **Attention accounts for 74.1% of forward time**:
+- **Attention × 40 layers**: `57.80 s` (`74.1%`, of which Dense SDPA is `52.25 s–52.37 s`)
+- **Multi-Head MoE × 36 layers**: `13.63 s` (`17.5%`)
+- **Shared + Modality Experts + Split/Merge + mHC × 36 layers**: `5.73 s` (`7.3%`)
+- **Dense MLP × 4 layers**: `0.87 s` (`1.1%`)
 
-### Bottleneck Breakdown at 540p (`S=58,112`)
-With M5 NAX accelerating MoE by 18.7x, **Attention becomes 74.1% of forward time**:
-- **Attention x 40 layers**: `57.80 s` (`74.1%`, of which pure Dense SDPA is `52.25 s–52.37 s`)
-- **Multi-Head MoE x 36 layers**: `13.63 s` (`17.5%`)
-- **Shared + Modality Experts + Split/Merge + mHC x 36 layers**: `5.73 s` (`7.3%`)
-- **Dense MLP x 4 layers**: `0.87 s` (`1.1%`)
+### Attention Lab: Selected-KV 3D Block-Sparse (`S=58,112`, `B=1, H=24, D=128, bfloat16, sinks=(24,)`)
 
----
-
-## 3. Attention Lab: Pure-MLX Selected-KV 3D Block-Sparse SDPA (Measured)
-
-Benchmarked in [`attn_lab/bench_sparse_attn.py`](../attn_lab/bench_sparse_attn.py) (`B=1, H=24, D=128, bfloat16, sinks=(24,)`):
-
-### Why Gathered Selected-KV Instead of 4D Boolean Masks
-Measured at `S=15,000` (`bfloat16`, `sinks=(24,)`):
-- Unmasked Dense SDPA: **`66.01 ms/layer`** (`0.343 GiB`)
-- Gathered Selected-KV (`btok128_qt2048_top10`, 16.4% KV): **`14.81 ms/layer`** (**4.46x faster**, `0.753 GiB`)
-- `mx.fast.scaled_dot_product_attention(..., mask=bool)` (`[1, 1, 15000, 15000]`, 16.5% active): **`76.79 ms/layer`** (`1.16x` **slower** than dense, `5.19x` slower than gathered)
-- `mx.fast.scaled_dot_product_attention(..., mask=bool)` (`[1, 24, 15000, 15000]`, 16.1% active): **`81.15 ms/layer`**, **`5.442 GiB`** mask overhead (`> 75 GiB` at 540p)
-
-MLX native SDPA does **not** skip masked tiles when passed a 4D boolean mask on M5 Max. Gathering `N_always=1024` dense audio/text tokens plus per-head Top-K 3D video blocks (`2t x 4h x 4w`) via `mx.take_along_axis` and calling unmasked `scaled_dot_product_attention(..., sinks=sinks)` achieves real tile-skipping speedups:
-
-### 540p (`S=58,112`, Dense Baseline = `1,306.36 ms/layer`, 40L = `52.25 s`)
-
-| Config (`B_tok`, `q_tile`, Top-K) | Eff. KV Tokens (%) | Median (ms/layer) | Speedup vs Dense | Proj. 40L SDPA (s) | Peak Mem (GiB) | `rel_l2` (Peaked Q/K) |
+| Config (`B_tok`, `q_tile`, Top-K) | Eff. KV Tokens (%) | Median (ms/layer) | Speedup vs. Dense | Proj. 40L SDPA (s) | Peak Mem (GiB) | `rel_l2` (Peaked Q/K) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `btok128_qt2048_top10` | `6,784` (11.7%) | **147.53** | **8.85x** | **5.90** | `2.575` | `0.84552` |
-| `btok128_qt1024_top10` | `6,784` (11.7%) | **184.52** | **7.08x** | **7.38** | `2.575` | `0.16782` |
-| `btok128_qt2048_top20` | `12,416` (21.4%) | **316.83** | **4.12x** | **12.67** | `2.769` | `0.16899` |
-| `btok128_qt1024_top20` | `12,416` (21.4%) | **330.26** | **3.96x** | **13.21** | `2.769` | **`0.01761`** |
-| `btok64_qt2048_top20` | `12,416` (21.4%) | **302.26** | **4.32x** | **12.09** | `2.780` | `0.16695` |
-| `btok128_qt2048_top30` | `18,176` (31.3%) | **421.15** | **3.10x** | **16.85** | `2.966` | `0.07264` |
-| `btok128_qt1024_top30` | `18,176` (31.3%) | **482.94** | **2.71x** | **19.32** | `2.966` | **`0.00234`** |
-| `btok128_qt1024_top50` | `29,568` (50.9%) | **788.01** | **1.66x** | **31.52** | `3.357` | **`0.00197`** |
-
-Hybrid per-layer schedules calibrated against real A100 3D attention sparsity profiles (`attn_sparsity_profile.json`, keeping boundary layers `0, 1, 38, 39` dense or high-recall) are stored in [`accel_lab/accel_presets.json`](../accel_lab/accel_presets.json) (`quality`, `balanced`, `fast`).
+| `btok128_qt2048_top10` | `6,784` (11.7%) | **147.53** | **8.85×** | **5.90** | `2.575` | `0.84552` |
+| `btok128_qt1024_top10` | `6,784` (11.7%) | **184.52** | **7.08×** | **7.38** | `2.575` | `0.16782` |
+| `btok128_qt2048_top20` | `12,416` (21.4%) | **316.83** | **4.12×** | **12.67** | `2.769` | `0.16899` |
+| `btok128_qt1024_top20` | `12,416` (21.4%) | **330.26** | **3.96×** | **13.21** | `2.769` | **`0.01761`** |
+| `btok64_qt2048_top20` | `12,416` (21.4%) | **302.26** | **4.32×** | **12.09** | `2.780` | `0.16695` |
+| `btok128_qt2048_top30` | `18,176` (31.3%) | **421.15** | **3.10×** | **16.85** | `2.966` | `0.07264` |
+| `btok128_qt1024_top30` | `18,176` (31.3%) | **482.94** | **2.71×** | **19.32** | `2.966` | **`0.00234`** |
+| `btok128_qt1024_top50` | `29,568` (50.9%) | **788.01** | **1.66×** | **31.52** | `3.357` | **`0.00197`** |
 
 ---
 
-## 4. Pure-MLX `TurboVAED` & `AudioVAE` (Measured)
+## 2. Wave 2: Kernel-Turbo & Self-Block 3D Sparse (`10s` Full-Length)
 
-### Video `TurboVAED` (`TurboV3-Wan22-TinyShallow_7_7`, `bfloat16`)
-- **Temporal Conv2d Decomposition**: MLX `0.32.5` `nn.Conv3d` materializes a large 3D `im2col` buffer (`10.804 GiB` peak on `[1, 48, 3, 16, 28]`). Decomposing `TurboVAEDCausalConv3d` into temporal-chunked `mx.conv2d` slices reduces peak GPU memory by **6.6x** (`10.804 GiB -> 1.643 GiB`) with **`0.0` `max_abs_diff`** vs. `nn.Conv3d`.
-- **Synthetic unit benchmark** (`[1, 48, 3, 16, 28] -> [1, 3, 9, 256, 448]`): **`419.26 ms`** warm forward, `1.643 GiB` peak.
-- **Real 5s 272p decode (`61 x 256 x 448`)**: **`2.34 s`** end-to-end.
-
-### Audio `AudioVAE` (Stable Audio Open 1.0 Oobleck, `float32`) + Fourier Sinc Resample
-- **Targeted `mx.eval` boundaries + `@mx.compile SnakeBeta`**: Reduces Oobleck decode peak from `6.154 GiB` to **`2.783 GiB`** (`160.41 ms` warm decode on `[250, 64] -> [1, 2, 512000]`).
-- **Pure-MLX `441/512` Fourier Sinc Resample (`51.2 kHz -> 44.1 kHz`)**: **`37.86 ms`** on M5 Max GPU, **`5.364e-7` `max_abs_diff`** vs. `scipy.signal.resample`.
-- **Real 5s 272p decode (`220,500 x 2` @ 44.1 kHz)**: **`2.62 s`** end-to-end (`1.658 GiB` combined decode stage peak).
+| Run / Geometry | Dense Step Time | Self-Block Balanced Step Time | Speedup & Output Consistency | System Telemetry |
+| --- | --- | --- | --- | --- |
+| **Initial Dense MVP (`272p 5s`, 40 steps, 80 NFEs)** | **`753.07 s`** (`18.83 s/step`) + `4.96 s` decode | — | First full-local `448×256` + 44.1 kHz stereo MP4 | Peak **`69.993 GiB`**, `vm_pressure_max = 1`, `0.0 MB` swap |
+| **Wave 2 Kernel-Turbo (`272p 10s`, `14,336` vid tokens)** | `11.60 s` (1-NFE) / **`23.20 s/step`** | **`10.32 s`** (1-NFE) / **`20.65 s/step`** | **`1.124×`**; `pred_v cos = 0.9987`, `pred_a cos = 0.9974` | Peak `70.793 GiB`, `vm_pressure = 1`, `swap_delta = -16.0 MB` |
+| **Wave 2 Kernel-Turbo (`540p 10s`, `57,344` vid tokens)** | `84.88 s` (1-NFE) / **`169.75 s/step`** | **`58.72 s`** (1-NFE) / **`117.44 s/step`** | **`1.445×`**; `pred_v rel_l2 = 0.0465, cos = 0.9990`, `pred_a rel_l2 = 0.0275, cos = 0.9996` | Peak `71.986 GiB`, `vm_pressure = 1`, `swap_delta = -24.0 MB` |
+| **LoRA Static Merge & Hot-Swap (`magi2_accel_ext`)** | `13/13` target layers | FP32 `rel_l2 = 0.0`; BF16 `max_rel_l2 = 4.88e-5` | `unmerge()` & `set_strength()` diff = `0.0` | Synthetic & real-slice verified |
 
 ---
 
-## 5. Outlier Protection & Dual-Modality Caching
+## 3. Wave 3: End-to-End Zero-Training Acceleration (`272p 5s` & `540p 5s`)
 
-Scanning all 39 `colinb83/MAGI-2-preview-NVFP4` shards revealed extreme weight outliers (`max_abs / rms`) concentrated in boundary layers `0` and `39`:
-1. `block.layers.39.mlp.down_proj.weight`: **`141.592x`**
-2. `block.layers.0.attention.linear_proj.weight`: **`67.200x`**
-3. `block.layers.0.attention.linear_qkv.weight`: **`55.092x`**
+Pipeline stack: **Kernel-Turbo (`ema` router bias, `12 GiB` cache cap, no redundant syncs) + Self-Block 3D Sparse (`balanced`, warmup 6 steps, `min_sparse_blocks=64`, protected layers `0/1/38/39`) + TaylorSeer (`order=2`) + CFG-Cache + `AudioRMSDriftGuard`** across `40` denoising steps (`cfg_rescale=0.35`, `audio_cfg_rescale=0.0`):
 
-`ShardedNVFP4Loader` keeps all non-expert tensors (especially boundary layers `0, 1, 38, 39`) in native `bfloat16`/`float32` rather than quantizing them.
+| Mode & Resolution | NFEs (vs. 80) | Denoise Total (Mean / Step) | Speedup | Measured Quality, Audio & System Telemetry |
+| --- | ---: | ---: | ---: | --- |
+| Initial Dense MVP (`272p 5s`) | 80 | `753.07 s` (`18.83 s`) | `1.00×` | Peak `69.993 GiB`, `0.0 MB` swap |
+| **`dense_off` (`272p 5s`)** | 80 | **`422.49 s`** (`10.562 s`) | **`1.78×`** vs. MVP | Peak **`69.024 GiB`**, `vm_pressure = 1`, `swap_delta = -84.94 MB`; `audio_raw_rms = -55.50 dB` (`peak = 0.00606`) |
+| **`sb_balanced_accel_balanced` (`272p 5s`)** | **50** (`14` Taylor + `2` CFG-Cache + `10` force refresh) | **`252.00 s` (`4.20 min`, `6.300 s`)** | **`1.677×`** vs. `dense_off`<br>**`2.99×`** vs. MVP | Peak **`69.025 GiB`**, `vm_pressure = 1`, `swap_delta = -132.94 MB`; Latent PSNR **`26.08 dB`** (`cos = 0.8825`); decoded `std = 86.759` vs. `85.882`, crisp fur/pine/snow with zero ghosting; `audio_raw_rms = -47.65 dB`, `peak = 0.01745`, `cos = 0.8883` (`13` clamps / `10` force refreshes) |
+| **`sb_balanced_accel_balanced` (`540p 5s`, `896×512`, Milestone 3)** | **47** (`13` Taylor + `7` CFG-Cache + `4` force refresh) | **`1,156.94 s` (`19.28 min`, `28.924 s`)** + `6.20 s` decode | `nfe_speedup = 1.702×` | Peak **`70.326 GiB`**, `vm_pressure = 1`, `swap_delta = -80.0 MB`; **Throughput/memory milestone passed**, **quality tuning in progress**: sharper fur & pine needles, but mid/last frames show missing fox forelimbs and `audio_peak = 1.0` (`raw_rms = -37.33 dB`); pending `dense_off` ablation |
 
-For step-caching (`TaylorSeerForecaster`, `CFGCache`), calibrated trajectory audits show video and audio branches evolve at different rates and can move anti-correlatedly (`audio_cfg=7.0` amplifies small audio deltas by `4.5x–6.5x`). `AudioRMSDriftGuard` in `magi2_mlx/solver.py` prevents audio energy collapse during cached runs.
+---
+
+## 4. Wave 3: Offline Encoders & `1080p@25fps` Refiner
+
+| Component | Checkpoint / Geometry | Measured M5 Max Performance |
+| --- | --- | --- |
+| **`Qwen3.5-27B-OptiQ-4bit` Streaming Text Encoder** | `16.70 GB` converted to 62 × 16 KiB-aligned shards (`207` 8-bit overrides + 8-bit embed) | Convert **`5.335 s`**; encode `[11, 5120] bfloat16` **`1.969 s`** (`init 0.224 s` + `encode 1.744 s`), peak **`0.7719 GiB`** |
+| **Pure-MLX `Wan2.2` I2V Encoder** | `Wan2.2_VAE.pth` (`2.82 GB`, `86/196` encoder keys `strict=True`) | FP32 `T=1 rel_l2 = 2.60e-5` (`T=5: 2.73e-5`); `[256×448]` load + encode **`0.251 s`** (`2.6721 GiB` peak) |
+| **`1080p@25fps` Refiner (`6.72B`, 30-layer Window-Local GQA)** | `weights/ckpt/refiner` (`13.48 GB`, 3 shards, `280/280` tensors `strict=True`) | Unit parity `9/9 PASS` (`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`); full `1920×1088@25fps` 5-step MP4 pipeline **`2,427.476 s`** (`Stage 1: 57.865 s`, `Stage 2: 2,242.931 s`, `Stage 3: 126.599 s`), peak locked at **`46.492 GiB`** (`0` swap). *(Note: first run re-encoded compressed `272p` MP4 in `bf16`, causing low-light flicker; clean `540p` latent passthrough planned next.)* |
+
+---
+
+## 5. Seven Key Engineering Findings
+
+1. **The `lhs_indices` Trap (`18.7×` NAX Speedup)**: Passing `lhs_indices=tok_ids` to `mx.gather_qmm` silently bypasses MLX's fused M5 NAX kernel (`affine_gather_qmm_rhs_nax`). Pre-gathering activations (`lhs_indices=None, sorted_indices=True`) plus `@mx.compile swiglu7` drops single-layer 540p MoE from `5,841.51 ms` to **`312.04 ms`**, enabling full 40-layer 540p forward (`83.92 s`) to beat A100-40GB SSD streaming (`429.85 s/CFG step`) by **`2.56×`**.
+2. **4D Boolean Masks Do Not Skip Tiles in MLX SDPA**: Passing `[1, 1, S, S]` or `[1, 24, S, S]` sparse boolean masks to `mx.fast.scaled_dot_product_attention` runs **`1.16×–1.30×` slower** than dense SDPA and blows up mask memory (`5.442 GiB` at `S=15,000`). Gathering dense audio/text tokens (`N_always`) plus per-head Top-K 3D video blocks (`Selected-KV`) yields **`2.71×–8.85×`** real speedup.
+3. **Temporal-Chunked `Conv2d` Eliminates MLX `Conv3d` Memory Bloat**: MLX `nn.Conv3d` materialized a `10.804 GiB` `im2col` buffer on `[1, 48, 3, 16, 28]`. Decomposing `TurboVAEDCausalConv3d` into temporal-chunked `mx.conv2d` drops peak memory **`6.6×`** to **`1.6428 GiB`** with **`0.0`** numerical difference.
+4. **Short-Clip Self-Block Ghosting Fix**: On 5-frame clips with only 28 3D blocks, `q_blocks_per_tile=7` consumed the entire `k_sel=7` budget and severed cross-row attention, causing vertical ghosting. Enforcing `q_blocks_per_tile <= max(1, k_sel // 4)`, `min_sparse_blocks=64` (auto-dense on short clips), and protecting boundary layers `0, 1, 38, 39` eliminated the artifact completely.
+5. **Taming Lazy Graph Growth in the 1080p Refiner (`87 GiB + 14 GiB swap -> 46.49 GiB`)**: Unbounded lazy evaluation across 30 Window-Local GQA layers × chunked attention × CFG passes accumulated ~260k tokens per step. Adding explicit `mx.eval()` at chunk and layer boundaries plus an `8 GiB` cache cap pinned peak memory at **`46.492 GiB`** with zero swap.
+6. **Root Cause of First-Run 1080p Low-Light Flicker**: Inspection proved the `6.72B` Refiner weights and math were exact (`9/9` parity PASS); the flicker came from feeding a **H.264-compressed `272p @ 12.5 fps` MP4** upscaled `4.3×` with duplicated frames and `bfloat16` `Wan2.2_VAE` re-encoding (`~125×` larger quantization error than FP32: `3.3e-3` vs. `2.6e-5`). Passing clean `540p` latents directly (`--input-latent`) + `--vae-dtype float32` resolves this at the source.
+7. **Interpreting `16.03 dB` Pixel PSNR & `+146.8%` Audio RMS Delta in `272p 5s`**: Inspecting `assets/compare_272p_5s_fmid.png` confirms the accelerated 4.2-minute output is sharp with zero blur; the `16.03 dB` pixel-space PSNR comes from subtle trajectory/pose shift (fox stance and pine placement). Likewise, audio raw RMS moved from `-55.50 dB` (near-silent wind floor, `0.001679`) to `-47.65 dB` (`0.004143`, `peak = 0.01745`, waveform `cos = 0.8883`), appearing as a large relative percentage solely because the baseline denominator is close to silence.

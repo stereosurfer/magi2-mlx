@@ -2284,7 +2284,7 @@
       "upstream_ref/inference/train/lora.py#L41 regex r'\\.mlp\\.\\w*(linear|fc)\\w*$' misses up_gate_proj and down_proj on mm_layers=[0,1,38,39] (46.61M for 'all' vs 50.14M for 'attn+mlp' at rank=16).",
       "upstream_ref/inference/train/lora.py#L64 already provides LoRAParametrization.enabled toggle: frozen teacher = enabled=False in VRAM (0 GiB duplicate base-model weight cost).",
       "upstream_ref/inference/train/moe_autograd.py#L170 MoEFunction wraps Triton flash_mh_moe_fwd with custom backward() but NO jvp() method; continuous-time sCM torch.func.jvp will fail unless MoEFunction.jvp is added or finite-difference / MeanFlow discrete-interval consistency is used.",
-      "upstream_ref/scripts/train.py#L191 tracks ema_v/ema_a scalar loss EMAs only — NO parameter EMA shadow weights exist yet.",
+      "upstream_ref/scripts/train.py#L191 tracks ema_v/ema_a scalar loss EMAs only \u2014 NO parameter EMA shadow weights exist yet.",
       "upstream_ref/scripts/train.py#L208 uses unweighted flow_matching_loss (no CFG-distilled target, no rCM/DMD2 objective, no audio RMS matching term)."
     ],
     "h100_80gb_vram_scenarios_gib": {
@@ -2349,6 +2349,66 @@
         "fits_h100_80gb": true
       }
     },
+    "cu_budget": {
+      "ai_ultra_remaining_cu": 2478.82,
+      "ai_pro_remaining_cu": 592.4,
+      "measured_a100_rate_cu_hr": 9.59,
+      "h100_rate_note": "No H100 Colab receipt observed in workspace; H100 CU costs are parameterized across 12/15/20 CU/hr scenarios pending 1st Colab probe.",
+      "phases": [
+        {
+          "phase": "P3.0 Precompute 40-60 clips + train_probe + 20-step loss check (272p)",
+          "hours_range": [
+            0.5,
+            1.0
+          ]
+        },
+        {
+          "phase": "P3.1 272p rCM/MeanFlow LoRA Pilot (400 optimizer steps)",
+          "hours_range": [
+            2.2,
+            3.5
+          ]
+        },
+        {
+          "phase": "P3.2 272p -> 540p DMD2/rCM Joint Distillation (800 steps, 5s/cpu-ckpt)",
+          "hours_range": [
+            6.5,
+            10.0
+          ]
+        },
+        {
+          "phase": "P3.3 12-16 step Eval + AudioRMSDriftGuard Export",
+          "hours_range": [
+            0.5,
+            1.0
+          ]
+        }
+      ],
+      "total_h100_hours_range": [
+        9.7,
+        15.5
+      ],
+      "scenario_matrix": {
+        "rate_12_cu_hr": {
+          "total_cu_low": 116.4,
+          "total_cu_high": 186.0,
+          "pct_of_ultra_balance_low": 4.7,
+          "pct_of_ultra_balance_high": 7.5
+        },
+        "rate_15_cu_hr": {
+          "total_cu_low": 145.5,
+          "total_cu_high": 232.5,
+          "pct_of_ultra_balance_low": 5.9,
+          "pct_of_ultra_balance_high": 9.4
+        },
+        "rate_20_cu_hr": {
+          "total_cu_low": 194.0,
+          "total_cu_high": 310.0,
+          "pct_of_ultra_balance_low": 7.8,
+          "pct_of_ultra_balance_high": 12.5
+        }
+      }
+    },
     "distillation_speedup_target": {
       "baseline_steps_100_cfg_nfes": 200,
       "target_steps_cfg_distilled": [
@@ -2371,6 +2431,24 @@
           13.3
         ]
       }
+    },
+    "go_nogo_criteria": {
+      "G0_local_engineering": [
+        "Pass CPU unit tests on mock model for: fixed lora.py 'all' regex, EMALoRATracker save/load, finite-difference rCM / MeanFlow loss, DMD2 dual-LoRA critic step, and audio RMS regularizer.",
+        "Verify LoRA enabled=False matches unmodified base teacher forward to 0.0 rel_l2."
+      ],
+      "G1_h100_probe": [
+        "Run scripts/train_probe.py --frames 32 --height 16 --width 28 (272p) with MAGI2_MOE_CPU_OFFLOAD=1 MAGI2_MOE_PREFETCH=1: peak VRAM <= 50 GiB, zero NaN/Inf gradients, non-zero grad on all LoRA/router tensors.",
+        "Verify train_loss_probe.py cached clips have own-caption MSE << other-caption MSE << zero-pred MSE, and log actual Colab H100 CU/hr rate."
+      ],
+      "G2_272p_pilot_400_steps": [
+        "12-16 step CFG-distilled student achieves finite loss & non-collapsed motion vs 100-step teacher on held-out prompts.",
+        "AudioRMSDriftGuard offline gate: |audio_rms_rel_diff_vs_100step| <= 2.0% on all validation clips (reject if > 2.0% -> increase audio RMS loss weight or separate audio LoRA lr)."
+      ],
+      "G3_540p_transfer_to_m5max": [
+        "Final distilled adapter loads into M5 Max magi2_mlx with NVFP4 experts (zero NaN/Inf, |audio_rms_rel_diff| <= 2.0%, 540p 12-16 step generation <= 10-14 min end-to-end).",
+        "Hard CU abort cap: stop Colab run if cumulative CU > 350 CU without monotonic validation improvement."
+      ]
     }
   }
 }

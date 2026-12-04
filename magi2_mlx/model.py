@@ -9,6 +9,7 @@ from typing import Any, Sequence
 import mlx.core as mx
 import numpy as np
 
+from . import attention as _attn_mod
 from .attention import (
     BlockSparseKVSelector,
     BlockSparseProfile,
@@ -244,9 +245,70 @@ class PreAdapter:
         self.video_b = video_b.astype(mx.float32)
         self.audio_w = audio_w.astype(mx.float32)
         self.audio_b = audio_b.astype(mx.float32)
-        self.text_w = text_w.astype(mx.float32)
-        self.text_b = text_b.astype(mx.float32)
+        self.text_w: mx.array | None = text_w.astype(mx.float32)
+        self.text_b: mx.array | None = text_b.astype(mx.float32)
         self.rope = ElementWiseFourierEmbed(rope_bands, head_dim=head_dim)
+
+    def release_text_embedder(self) -> None:
+        """Release text projection weights after caching text rows via ``embed_text_once``."""
+        self.text_w = None
+        self.text_b = None
+
+    def embed_text_once(
+        self,
+        text_tokens: mx.array,
+        *,
+        time_channel_dim: int = 64,
+        chunk_size: int = 4096,
+    ) -> mx.array:
+        """Encode prompt tokens once into ``[N_txt, stream_dim]`` BF16 with ``t=0.0`` time embed."""
+        toks = text_tokens[0] if (text_tokens.ndim == 3 and text_tokens.shape[0] == 1) else text_tokens
+        if toks.ndim != 2:
+            raise ValueError(
+                f"Expected 2D [N_txt, text_dim] or 3D [1, N_txt, text_dim] text_tokens, got {text_tokens.shape}"
+            )
+        n_txt = int(toks.shape[0])
+        stream_dim = int(self.video_w.shape[0])
+        if n_txt == 0:
+            return mx.zeros((0, stream_dim), dtype=mx.bfloat16)
+        if self.text_w is None or self.text_b is None:
+            raise RuntimeError("PreAdapter text_w/text_b have been released; pass precomputed_text_rows")
+
+        step = max(1, int(chunk_size))
+        parts: list[mx.array] = []
+        for s0 in range(0, n_txt, step):
+            s1 = min(s0 + step, n_txt)
+            tc = mx.matmul(toks[s0:s1].astype(mx.float32), self.text_w.T) + self.text_b
+            if time_channel_dim > 0:
+                t_emb = sinusoidal_embedding_1d(
+                    time_channel_dim, mx.zeros((s1 - s0,), dtype=mx.float32)
+                )
+                tc = mx.concatenate([t_emb, tc[:, time_channel_dim:]], axis=-1)
+            tc_bf = tc.astype(mx.bfloat16)
+            mx.eval(tc_bf)
+            parts.append(tc_bf)
+        out = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+        mx.eval(out)
+        return out
+
+    @staticmethod
+    def _resolve_video_per_token_t(
+        t_video_per_token: mx.array,
+        n_vid: int,
+    ) -> mx.array:
+        tv = t_video_per_token.astype(mx.float32)
+        if tv.ndim == 2 and tv.shape[0] == 1:
+            tv = tv[0]
+        elif tv.ndim == 2 and tv.shape[1] == 1:
+            tv = tv[:, 0]
+        if tv.ndim != 1:
+            raise ValueError(f"Expected 1D t_video_per_token, got {t_video_per_token.shape}")
+        n_t = int(tv.shape[0])
+        if n_t == n_vid:
+            return tv
+        if n_t > 0 and n_vid % n_t == 0:
+            return mx.repeat(tv, n_vid // n_t, axis=0)
+        raise ValueError(f"t_video_per_token length {n_t} does not match or divide n_vid={n_vid}")
 
     def __call__(
         self,
@@ -262,8 +324,111 @@ class PreAdapter:
         if audio_tokens.shape[0] > 0:
             parts.append(mx.matmul(audio_tokens.astype(mx.float32), self.audio_w.T) + self.audio_b)
         if text_tokens.shape[0] > 0:
+            if self.text_w is None or self.text_b is None:
+                raise RuntimeError("PreAdapter text_w/text_b have been released; use forward_chunked with precomputed_text_rows=True")
             parts.append(mx.matmul(text_tokens.astype(mx.float32), self.text_w.T) + self.text_b)
         out_x = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+        return out_x, rope
+
+    def forward_chunked(
+        self,
+        video_tokens: mx.array,
+        audio_tokens: mx.array,
+        text_tokens_or_rows: mx.array,
+        coords: mx.array,
+        *,
+        t_video: float | None = None,
+        t_video_per_token: mx.array | None = None,
+        t_audio: float | None = 0.0,
+        precomputed_text_rows: bool = False,
+        chunk_size: int = 4096,
+        time_channel_dim: int = 64,
+        out_dtype: mx.Dtype = mx.bfloat16,
+    ) -> tuple[mx.array, mx.array]:
+        """Chunked PreAdapter projecting in float32 per chunk with optional per-token time embed."""
+        rope = self.rope(coords)
+        step = max(1, int(chunk_size))
+        n_vid = int(video_tokens.shape[0])
+        n_aud = int(audio_tokens.shape[0])
+        txt_in = (
+            text_tokens_or_rows[0]
+            if (text_tokens_or_rows.ndim == 3 and text_tokens_or_rows.shape[0] == 1)
+            else text_tokens_or_rows
+        )
+        n_txt = int(txt_in.shape[0])
+        apply_time = (
+            (t_video is not None)
+            or (t_video_per_token is not None)
+            or (t_audio is not None and float(t_audio) != 0.0)
+        )
+
+        parts: list[mx.array] = []
+        if n_vid > 0:
+            t_vid_tok = (
+                self._resolve_video_per_token_t(t_video_per_token, n_vid)
+                if t_video_per_token is not None
+                else None
+            )
+            for s0 in range(0, n_vid, step):
+                s1 = min(s0 + step, n_vid)
+                vc = mx.matmul(video_tokens[s0:s1].astype(mx.float32), self.video_w.T) + self.video_b
+                if time_channel_dim > 0 and (t_vid_tok is not None or t_video is not None):
+                    t_vec = (
+                        t_vid_tok[s0:s1]
+                        if t_vid_tok is not None
+                        else mx.full((s1 - s0,), float(t_video), dtype=mx.float32)  # type: ignore[arg-type]
+                    )
+                    t_emb = sinusoidal_embedding_1d(time_channel_dim, t_vec)
+                    vc = mx.concatenate([t_emb, vc[:, time_channel_dim:]], axis=-1)
+                vc_out = vc.astype(out_dtype)
+                mx.eval(vc_out)
+                parts.append(vc_out)
+
+        if n_aud > 0:
+            for s0 in range(0, n_aud, step):
+                s1 = min(s0 + step, n_aud)
+                ac = mx.matmul(audio_tokens[s0:s1].astype(mx.float32), self.audio_w.T) + self.audio_b
+                if apply_time and t_audio is not None and time_channel_dim > 0:
+                    t_emb = sinusoidal_embedding_1d(
+                        time_channel_dim, mx.full((s1 - s0,), float(t_audio), dtype=mx.float32)
+                    )
+                    ac = mx.concatenate([t_emb, ac[:, time_channel_dim:]], axis=-1)
+                ac_out = ac.astype(out_dtype)
+                mx.eval(ac_out)
+                parts.append(ac_out)
+
+        if n_txt > 0:
+            if precomputed_text_rows:
+                tc_out = txt_in.astype(out_dtype) if txt_in.dtype != out_dtype else txt_in
+                mx.eval(tc_out)
+                parts.append(tc_out)
+            else:
+                if self.text_w is None or self.text_b is None:
+                    raise RuntimeError(
+                        "PreAdapter text_w/text_b have been released; pass precomputed_text_rows=True"
+                    )
+                for s0 in range(0, n_txt, step):
+                    s1 = min(s0 + step, n_txt)
+                    tc = mx.matmul(txt_in[s0:s1].astype(mx.float32), self.text_w.T) + self.text_b
+                    if apply_time and time_channel_dim > 0:
+                        t_emb = sinusoidal_embedding_1d(
+                            time_channel_dim, mx.zeros((s1 - s0,), dtype=mx.float32)
+                        )
+                        tc = mx.concatenate([t_emb, tc[:, time_channel_dim:]], axis=-1)
+                    tc_out = tc.astype(out_dtype)
+                    mx.eval(tc_out)
+                    parts.append(tc_out)
+
+        out_x = (
+            parts[0]
+            if len(parts) == 1
+            else (
+                mx.concatenate(parts, axis=0)
+                if parts
+                else mx.zeros((0, int(self.video_w.shape[0])), dtype=out_dtype)
+            )
+        )
+        mx.eval(out_x, rope)
         return out_x, rope
 
     @classmethod
@@ -346,6 +511,42 @@ class PostAdapter:
         )
         return v_out, a_out
 
+    def forward_chunked(
+        self,
+        x: mx.array,
+        n_vid: int,
+        n_aud: int,
+        *,
+        chunk_size: int = 4096,
+    ) -> tuple[mx.array, mx.array]:
+        """Chunk fp32 cast + RMSNorm to reduce activation peak, then run a single whole matmul."""
+        step = max(1, int(chunk_size))
+        if n_vid > 0:
+            v_parts: list[mx.array] = []
+            for s0 in range(0, n_vid, step):
+                s1 = min(s0 + step, n_vid)
+                vc = self.final_norm_video(x[s0:s1].astype(mx.float32))
+                mx.eval(vc)
+                v_parts.append(vc)
+            v_nrm = v_parts[0] if len(v_parts) == 1 else mx.concatenate(v_parts, axis=0)
+            v_out = mx.matmul(v_nrm, self.final_linear_video_w.T)
+        else:
+            v_out = mx.zeros((0, self.final_linear_video_w.shape[0]), dtype=mx.float32)
+
+        if n_aud > 0:
+            a_parts: list[mx.array] = []
+            for s0 in range(n_vid, n_vid + n_aud, step):
+                s1 = min(s0 + step, n_vid + n_aud)
+                ac = self.final_norm_audio(x[s0:s1].astype(mx.float32))
+                mx.eval(ac)
+                a_parts.append(ac)
+            a_nrm = a_parts[0] if len(a_parts) == 1 else mx.concatenate(a_parts, axis=0)
+            a_out = mx.matmul(a_nrm, self.final_linear_audio_w.T)
+        else:
+            a_out = mx.zeros((0, self.final_linear_audio_w.shape[0]), dtype=mx.float32)
+
+        return v_out, a_out
+
     def forward_packed(self, x: mx.array, n_vid: int, n_aud: int) -> mx.array:
         """Return [S, 64] float32 padded token output matching upstream PostAdapter."""
         v_out, a_out = self(x, n_vid, n_aud)
@@ -394,6 +595,37 @@ class PostAdapter:
             stream_dim=sd,
             rms_norm_eps=config.rms_norm_eps,
         )
+
+
+@mx.compile
+def _gate_attn_output_compiled(out_perm: mx.array, g: mx.array) -> mx.array:
+    """Compiled sigmoid attention gating and head flattening [S, H, D] -> [S, H*D]."""
+    return (out_perm * mx.sigmoid(g)[:, :, None]).reshape(out_perm.shape[0], -1)
+
+
+def _apply_attn_gate(
+    attn: "Magi2CheckpointAttention",
+    out_perm: mx.array,
+    g: mx.array,
+    out_dtype: mx.Dtype,
+) -> mx.array:
+    """Apply attention output sigmoid gate using attention.gate_attn_output if present."""
+    expected_shape = (out_perm.shape[0], out_perm.shape[1] * out_perm.shape[2])
+    fn = getattr(attn, "gate_attn_output", None)
+    if fn is None:
+        fn = getattr(_attn_mod, "gate_attn_output", None)
+    if callable(fn):
+        try:
+            gated = fn(out_perm, g)
+            if isinstance(gated, mx.array):
+                if gated.shape == out_perm.shape:
+                    gated = gated.reshape(expected_shape)
+                if gated.shape == expected_shape:
+                    return gated if gated.dtype == out_dtype else gated.astype(out_dtype)
+        except (TypeError, ValueError):
+            pass
+    gated = _gate_attn_output_compiled(out_perm, g)
+    return gated if gated.dtype == out_dtype else gated.astype(out_dtype)
 
 
 class Magi2CheckpointAttention:
@@ -500,7 +732,7 @@ class Magi2CheckpointAttention:
 
         out_seq = attn_out[0].transpose(1, 0, 2)  # [S, H, D]
         out_perm = dispatcher.permute(out_seq)
-        out_gated = (out_perm * mx.sigmoid(g)[:, :, None]).reshape(S, dim).astype(x_perm.dtype)
+        out_gated = _apply_attn_gate(self, out_perm, g, x_perm.dtype)
         return self.linear_proj(out_gated, modality_counts=counts)
 
     @classmethod
@@ -709,11 +941,14 @@ class Magi2MultiHeadMoEMLP:
         moe_in = mx.matmul(xn, self.split_linear_w.T)
         x_heads = moe_in.reshape(S, self.moe_mlp.num_heads, self.moe_mlp.experts.d_head)
         part_idx, probs = self.moe_mlp.route(x_heads)
-        head_outs = [
-            self.moe_mlp.forward_head(x_heads[:, h, :], part_idx[h], probs[h], head_idx=h)
-            for h in range(self.moe_mlp.num_heads)
-        ]
-        moe_cat = mx.stack(head_outs, axis=1).reshape(S, dim)
+        if hasattr(self.moe_mlp, "forward_all_heads"):
+            moe_cat = self.moe_mlp.forward_all_heads(x_heads, part_idx, probs).reshape(S, dim)
+        else:
+            head_outs = [
+                self.moe_mlp.forward_head(x_heads[:, h, :], part_idx[h], probs[h], head_idx=h)
+                for h in range(self.moe_mlp.num_heads)
+            ]
+            moe_cat = mx.stack(head_outs, axis=1).reshape(S, dim)
         moe_out = mx.matmul(moe_cat, self.merge_linear_w.T)
 
         # Shared + Modality-specific SwiGLU-7 experts
@@ -821,6 +1056,23 @@ class Magi2MultiHeadMoEMLP:
         )
 
 
+def _slice_modality_counts(
+    counts: Sequence[int],
+    start: int,
+    end: int,
+) -> tuple[int, ...]:
+    """Return per-modality token counts overlapping contiguous slice [start, end)."""
+    out: list[int] = []
+    offset = 0
+    for c in counts:
+        cnt = int(c)
+        lo = max(start, offset)
+        hi = min(end, offset + cnt)
+        out.append(max(0, hi - lo))
+        offset += cnt
+    return tuple(out)
+
+
 class _Magi2BlockBase:
     """Shared mHC + Attention + MLP residual flow for boundary and MoE layers."""
 
@@ -856,7 +1108,19 @@ class _Magi2BlockBase:
         sparse_selector: BlockSparseKVSelector | None = None,
         layout: TokenLayout | None = None,
         q_tile: int | None = None,
+        token_chunk: int | None = None,
     ) -> mx.array:
+        if token_chunk is not None and hidden_states.shape[0] > token_chunk:
+            return self.forward_chunked(
+                hidden_states,
+                rope,
+                dispatcher,
+                sparse_selector=sparse_selector,
+                layout=layout,
+                q_tile=q_tile,
+                token_chunk=token_chunk,
+            )
+
         S = hidden_states.shape[0]
         s_stream = hidden_states.reshape(S, self.n_mhc, self.dim)
         counts = dispatcher.counts
@@ -880,6 +1144,164 @@ class _Magi2BlockBase:
         mlp_out = self.mlp(mlp_in, dispatcher)
         s_out = self.mhc_mlp.post_mix(s_mid, mlp_out, h_post_m_, h_res_m_)
         return s_out.reshape(S, self.n_mhc * self.dim)
+
+    def forward_chunked(
+        self,
+        hidden_states: mx.array,
+        rope: mx.array,
+        dispatcher: ModalityDispatcher,
+        *,
+        sparse_selector: BlockSparseKVSelector | None = None,
+        layout: TokenLayout | None = None,
+        q_tile: int | None = None,
+        token_chunk: int = 4096,
+    ) -> mx.array:
+        """Phase A / B / C token-chunked block execution to bound 540p peak activation memory."""
+        S = int(hidden_states.shape[0])
+        if token_chunk <= 0:
+            raise ValueError(f"token_chunk must be positive, got {token_chunk}")
+        if S <= token_chunk:
+            return self(
+                hidden_states,
+                rope,
+                dispatcher,
+                sparse_selector=sparse_selector,
+                layout=layout,
+                q_tile=q_tile,
+                token_chunk=None,
+            )
+
+        attn = self.attention
+        H = attn.num_heads
+        D = attn.head_dim
+        s_stream = hidden_states.reshape(S, self.n_mhc, self.dim)
+        counts = dispatcher.counts
+        is_identity = dispatcher.is_identity
+        rope_perm = rope if is_identity else dispatcher.permute(rope)
+
+        # Phase A: Chunked pre-attention mHC + QKV + QK-Norm + 3D RoPE
+        chunks_meta: list[tuple[int, int, tuple[int, ...]]] = []
+        q_chunks: list[mx.array] = []
+        k_chunks: list[mx.array] = []
+        v_chunks: list[mx.array] = []
+        g_chunks: list[mx.array] = []
+        h_post_a_chunks: list[mx.array] = []
+        h_res_a_chunks: list[mx.array] = []
+
+        for c0 in range(0, S, token_chunk):
+            c1 = min(c0 + token_chunk, S)
+            chunk_len = c1 - c0
+            sub_counts = _slice_modality_counts(counts, c0, c1)
+            chunks_meta.append((c0, c1, sub_counts))
+
+            attn_in_c, h_post_a_c, h_res_a_c = self.mhc_attn.pre_mix(
+                s_stream[c0:c1], self.mhc_norm, modality_counts=sub_counts
+            )
+            xn_c = attn.pre_norm(attn_in_c, modality_counts=sub_counts)
+            g_c = attn.linear_g(xn_c, modality_counts=sub_counts)
+            qkv_c = attn.linear_qkv(xn_c, modality_counts=sub_counts)
+            q_c, k_c, v_c = mx.split(qkv_c, 3, axis=-1)
+
+            q_c = attn.q_norm(q_c.reshape(chunk_len, H, D), modality_counts=sub_counts)
+            k_c = attn.k_norm(k_c.reshape(chunk_len, H, D), modality_counts=sub_counts)
+            v_c = v_c.reshape(chunk_len, H, D)
+
+            cos_c, sin_c = split_packed_rope(rope_perm[c0:c1])
+            q_c = apply_3d_rope(q_c[None, :, :, :], cos_c, sin_c, interleaved=False)[0].astype(mx.bfloat16)
+            k_c = apply_3d_rope(k_c[None, :, :, :], cos_c, sin_c, interleaved=False)[0].astype(mx.bfloat16)
+            v_c = v_c.astype(mx.bfloat16)
+
+            if is_identity:
+                q_c = q_c.transpose(1, 0, 2)[None, :, :, :]
+                k_c = k_c.transpose(1, 0, 2)[None, :, :, :]
+                v_c = v_c.transpose(1, 0, 2)[None, :, :, :]
+
+            mx.eval(q_c, k_c, v_c, g_c, h_post_a_c, h_res_a_c)
+            q_chunks.append(q_c)
+            k_chunks.append(k_c)
+            v_chunks.append(v_c)
+            g_chunks.append(g_c)
+            h_post_a_chunks.append(h_post_a_c)
+            h_res_a_chunks.append(h_res_a_c)
+
+        if is_identity:
+            q_bhsd = mx.concatenate(q_chunks, axis=2)
+            k_bhsd = mx.concatenate(k_chunks, axis=2)
+            v_bhsd = mx.concatenate(v_chunks, axis=2)
+        else:
+            q_perm = mx.concatenate(q_chunks, axis=0)
+            k_perm = mx.concatenate(k_chunks, axis=0)
+            v_perm = mx.concatenate(v_chunks, axis=0)
+            q_bhsd = dispatcher.inv_permute(q_perm)[None, :, :, :].transpose(0, 2, 1, 3)
+            k_bhsd = dispatcher.inv_permute(k_perm)[None, :, :, :].transpose(0, 2, 1, 3)
+            v_bhsd = dispatcher.inv_permute(v_perm)[None, :, :, :].transpose(0, 2, 1, 3)
+            del q_perm, k_perm, v_perm
+        mx.eval(q_bhsd, k_bhsd, v_bhsd)
+        del q_chunks, k_chunks, v_chunks, rope_perm
+
+        # Phase B: Full or block-sparse Selected-KV SDPA in sequence order
+        eff_q_tile = q_tile if q_tile is not None else attn.q_tile
+        if sparse_selector is not None and sparse_selector.profile.should_sparsify(attn.layer_idx):
+            attn_out = sparse_selector.run_sdpa(
+                attn.layer_idx,
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                scale=attn.scale,
+                sinks=attn.sinks_1d,
+                layout=layout,
+                q_tile=eff_q_tile,
+            )
+        elif eff_q_tile is not None and S > eff_q_tile:
+            sdpa_chunks = [
+                mx.fast.scaled_dot_product_attention(
+                    q_bhsd[:, :, qs : min(qs + eff_q_tile, S), :],
+                    k_bhsd,
+                    v_bhsd,
+                    scale=attn.scale,
+                    sinks=attn.sinks_1d,
+                )
+                for qs in range(0, S, eff_q_tile)
+            ]
+            attn_out = mx.concatenate(sdpa_chunks, axis=2)
+            del sdpa_chunks
+        else:
+            attn_out = mx.fast.scaled_dot_product_attention(
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                scale=attn.scale,
+                sinks=attn.sinks_1d,
+            )
+
+        out_seq = attn_out[0].transpose(1, 0, 2)
+        out_perm = dispatcher.permute(out_seq)
+        mx.eval(out_perm)
+        del q_bhsd, k_bhsd, v_bhsd, attn_out, out_seq
+
+        # Phase C: Chunked gate + linear_proj + mHC post_mix + mHC pre_mix + MLP + mHC post_mix
+        out_chunks: list[mx.array] = []
+        for idx, (c0, c1, sub_counts) in enumerate(chunks_meta):
+            chunk_len = c1 - c0
+            out_gated_c = _apply_attn_gate(attn, out_perm[c0:c1], g_chunks[idx], hidden_states.dtype)
+            attn_out_c = attn.linear_proj(out_gated_c, modality_counts=sub_counts)
+            s_mid_c = self.mhc_attn.post_mix(
+                s_stream[c0:c1], attn_out_c, h_post_a_chunks[idx], h_res_a_chunks[idx]
+            )
+            mlp_in_c, h_post_m_c, h_res_m_c = self.mhc_mlp.pre_mix(
+                s_mid_c, self.mhc_norm, modality_counts=sub_counts
+            )
+            sub_disp = ModalityDispatcher(counts=sub_counts)
+            mlp_out_c = self.mlp(mlp_in_c, sub_disp)
+            s_out_c = self.mhc_mlp.post_mix(
+                s_mid_c, mlp_out_c, h_post_m_c, h_res_m_c
+            ).reshape(chunk_len, self.n_mhc * self.dim)
+            mx.eval(s_out_c)
+            out_chunks.append(s_out_c)
+
+        s_out = mx.concatenate(out_chunks, axis=0)
+        mx.eval(s_out)
+        return s_out
 
     @classmethod
     def _synthetic_mhc(
@@ -1070,45 +1492,166 @@ class Magi2PreviewModel:
         C = video_tokens.shape[-1]
         return video_tokens.reshape(T, H, W, C).transpose(3, 0, 1, 2)[None, :, :, :, :]
 
+    def _prepare_branch_inputs(
+        self,
+        video_tokens: mx.array,
+        audio_tokens: mx.array,
+        text_tokens: mx.array | None,
+        coords: mx.array,
+        *,
+        t_norm: float | None = None,
+        precomputed_text_rows: mx.array | None = None,
+        video_frame_t_norm: mx.array | None = None,
+        use_chunked_adapters: bool = False,
+        adapter_chunk_size: int = 4096,
+        eval_per_layer: bool = True,
+    ) -> tuple[mx.array, mx.array, ModalityDispatcher, mx.array, int, int]:
+        """Project tokens with PreAdapter (chunked or full) and prepare permuted block stream."""
+        n_vid = int(video_tokens.shape[0])
+        n_aud = int(audio_tokens.shape[0])
+        if precomputed_text_rows is not None:
+            txt_rows = (
+                precomputed_text_rows[0]
+                if (precomputed_text_rows.ndim == 3 and precomputed_text_rows.shape[0] == 1)
+                else precomputed_text_rows
+            )
+            n_txt = int(txt_rows.shape[0])
+            text_arg = txt_rows
+        else:
+            if text_tokens is None:
+                raise ValueError("Either text_tokens or precomputed_text_rows must be provided")
+            txt_rows = (
+                text_tokens[0]
+                if (text_tokens.ndim == 3 and text_tokens.shape[0] == 1)
+                else text_tokens
+            )
+            n_txt = int(txt_rows.shape[0])
+            text_arg = txt_rows
+
+        if use_chunked_adapters:
+            x, rope = self.pre_adapter.forward_chunked(
+                video_tokens,
+                audio_tokens,
+                text_arg,
+                coords,
+                t_video=t_norm if video_frame_t_norm is None else None,
+                t_video_per_token=video_frame_t_norm,
+                t_audio=0.0 if t_norm is None else float(t_norm),
+                precomputed_text_rows=(precomputed_text_rows is not None),
+                chunk_size=adapter_chunk_size,
+                time_channel_dim=self.time_channel_dim,
+                out_dtype=mx.bfloat16,
+            )
+        else:
+            if precomputed_text_rows is not None:
+                empty_txt = mx.zeros((0, self.config.text_dim), dtype=mx.float32)
+                if n_vid + n_aud > 0:
+                    x_va, rope = self.pre_adapter(video_tokens, audio_tokens, empty_txt, coords)
+                else:
+                    rope = self.pre_adapter.rope(coords)
+                    x_va = mx.zeros((0, self.config.stream_dim), dtype=mx.float32)
+                if (t_norm is not None or video_frame_t_norm is not None) and self.time_channel_dim > 0 and n_vid + n_aud > 0:
+                    t_parts: list[mx.array] = []
+                    if n_vid > 0:
+                        if video_frame_t_norm is not None:
+                            t_parts.append(self.pre_adapter._resolve_video_per_token_t(video_frame_t_norm, n_vid))
+                        else:
+                            t_parts.append(mx.full((n_vid,), float(t_norm), dtype=mx.float32))  # type: ignore[arg-type]
+                    if n_aud > 0:
+                        aud_val = 0.0 if t_norm is None else float(t_norm)
+                        t_parts.append(mx.full((n_aud,), aud_val, dtype=mx.float32))
+                    raw_va_t = t_parts[0] if len(t_parts) == 1 else mx.concatenate(t_parts, axis=0)
+                    t_emb = sinusoidal_embedding_1d(self.time_channel_dim, raw_va_t)
+                    x_va = mx.concatenate([t_emb, x_va[:, self.time_channel_dim :]], axis=-1)
+                if n_txt > 0 and n_vid + n_aud > 0:
+                    x = mx.concatenate([x_va.astype(mx.bfloat16), txt_rows.astype(mx.bfloat16)], axis=0)
+                elif n_txt > 0:
+                    x = txt_rows.astype(mx.bfloat16)
+                else:
+                    x = x_va
+            else:
+                x, rope = self.pre_adapter(video_tokens, audio_tokens, txt_rows, coords)
+                if (t_norm is not None or video_frame_t_norm is not None) and self.time_channel_dim > 0:
+                    t_parts = []
+                    if n_vid > 0:
+                        if video_frame_t_norm is not None:
+                            t_parts.append(self.pre_adapter._resolve_video_per_token_t(video_frame_t_norm, n_vid))
+                        else:
+                            t_parts.append(mx.full((n_vid,), float(t_norm), dtype=mx.float32))  # type: ignore[arg-type]
+                    if n_aud > 0:
+                        aud_val = 0.0 if t_norm is None else float(t_norm)
+                        t_parts.append(mx.full((n_aud,), aud_val, dtype=mx.float32))
+                    if n_txt > 0:
+                        t_parts.append(mx.zeros((n_txt,), dtype=mx.float32))
+                    raw_t = t_parts[0] if len(t_parts) == 1 else mx.concatenate(t_parts, axis=0)
+                    t_emb = sinusoidal_embedding_1d(self.time_channel_dim, raw_t)
+                    x = mx.concatenate([t_emb, x[:, self.time_channel_dim :]], axis=-1)
+
+        dispatcher = ModalityDispatcher(counts=(n_vid, n_aud, n_txt))
+        h = dispatcher.permute(x if x.dtype == mx.bfloat16 else x.astype(mx.bfloat16))
+        if eval_per_layer:
+            mx.eval(h, rope)
+        return h, rope, dispatcher, x, n_vid, n_aud
+
+    def _postprocess_branch(
+        self,
+        h: mx.array,
+        dispatcher: ModalityDispatcher,
+        n_vid: int,
+        n_aud: int,
+        *,
+        use_chunked_adapters: bool = False,
+        adapter_chunk_size: int = 4096,
+        capture_dict: dict[str, mx.array] | None = None,
+        capture_tokens: int = 384,
+    ) -> tuple[mx.array, mx.array]:
+        h_out = dispatcher.inv_permute(h)
+        if capture_dict is not None:
+            capture_dict["block_out"] = h_out[:capture_tokens]
+        if use_chunked_adapters:
+            return self.post_adapter.forward_chunked(
+                h_out, n_vid, n_aud, chunk_size=adapter_chunk_size
+            )
+        return self.post_adapter(h_out, n_vid, n_aud)
+
     def forward_tokens(
         self,
         video_tokens: mx.array,
         audio_tokens: mx.array,
-        text_tokens: mx.array,
+        text_tokens: mx.array | None,
         coords: mx.array,
         *,
         t_norm: float | None = None,
         layout: TokenLayout | None = None,
         use_sparse: bool = True,
         q_tile: int | None = None,
+        token_chunk: int | None = None,
+        precomputed_text_rows: mx.array | None = None,
+        video_frame_t_norm: mx.array | None = None,
+        use_chunked_adapters: bool = False,
+        adapter_chunk_size: int = 4096,
         eval_per_layer: bool = True,
         capture_dict: dict[str, mx.array] | None = None,
         capture_layers: Sequence[int] = (0, 2, 20, 39),
         capture_tokens: int = 384,
     ) -> tuple[mx.array, mx.array]:
         """Run PreAdapter -> TransformerLayers -> PostAdapter on flat modality tokens."""
-        n_vid = int(video_tokens.shape[0])
-        n_aud = int(audio_tokens.shape[0])
-        n_txt = int(text_tokens.shape[0])
-
-        x, rope = self.pre_adapter(video_tokens, audio_tokens, text_tokens, coords)
-        if t_norm is not None and self.time_channel_dim > 0:
-            raw_t = np.concatenate(
-                [
-                    np.full((n_vid + n_aud,), float(t_norm), dtype=np.float32),
-                    np.zeros((n_txt,), dtype=np.float32),
-                ]
-            )
-            t_emb = sinusoidal_embedding_1d(self.time_channel_dim, mx.array(raw_t, dtype=mx.float32))
-            x = mx.concatenate([t_emb, x[:, self.time_channel_dim :]], axis=-1)
-
+        h, rope, dispatcher, x_pre, n_vid, n_aud = self._prepare_branch_inputs(
+            video_tokens,
+            audio_tokens,
+            text_tokens,
+            coords,
+            t_norm=t_norm,
+            precomputed_text_rows=precomputed_text_rows,
+            video_frame_t_norm=video_frame_t_norm,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+            eval_per_layer=eval_per_layer,
+        )
         if capture_dict is not None:
-            capture_dict["pre_adapter_x"] = x[:capture_tokens]
+            capture_dict["pre_adapter_x"] = x_pre[:capture_tokens]
+        del x_pre
 
-        dispatcher = ModalityDispatcher(counts=(n_vid, n_aud, n_txt))
-        h = dispatcher.permute(x.astype(mx.bfloat16))
-        if eval_per_layer:
-            mx.eval(h, rope)
         selector = self.sparse_selector if use_sparse else None
         cap_set = set(capture_layers)
 
@@ -1120,6 +1663,7 @@ class Magi2PreviewModel:
                 sparse_selector=selector,
                 layout=layout,
                 q_tile=q_tile,
+                token_chunk=token_chunk,
             )
             if eval_per_layer:
                 mx.eval(h)
@@ -1127,21 +1671,32 @@ class Magi2PreviewModel:
                 h_unperm = dispatcher.inv_permute(h)
                 capture_dict[f"layer_{layer_idx}"] = h_unperm[:capture_tokens]
 
-        h_out = dispatcher.inv_permute(h)
-        if capture_dict is not None:
-            capture_dict["block_out"] = h_out[:capture_tokens]
-        return self.post_adapter(h_out, n_vid, n_aud)
+        return self._postprocess_branch(
+            h,
+            dispatcher,
+            n_vid,
+            n_aud,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+            capture_dict=capture_dict,
+            capture_tokens=capture_tokens,
+        )
 
     def __call__(
         self,
         video_latent: mx.array,
         audio_latent: mx.array,
-        text_embeds: mx.array,
+        text_embeds: mx.array | None,
         *,
         t_step: float,
         layout: TokenLayout,
         use_sparse: bool = True,
         q_tile: int | None = None,
+        token_chunk: int | None = None,
+        precomputed_text_rows: mx.array | None = None,
+        video_frame_t_norm: mx.array | None = None,
+        use_chunked_adapters: bool = False,
+        adapter_chunk_size: int = 4096,
         eval_per_layer: bool = True,
         capture_dict: dict[str, mx.array] | None = None,
         capture_layers: Sequence[int] = (0, 2, 20, 39),
@@ -1153,8 +1708,21 @@ class Magi2PreviewModel:
         """
         v_tok = self.patchify_video(video_latent)
         a_tok = audio_latent[0] if audio_latent.ndim == 3 else audio_latent
-        t_tok = text_embeds[0] if text_embeds.ndim == 3 else text_embeds
-        coords = build_coords_for_layout(layout, int(t_tok.shape[0]))
+        if precomputed_text_rows is not None:
+            t_rows = (
+                precomputed_text_rows[0]
+                if (precomputed_text_rows.ndim == 3 and precomputed_text_rows.shape[0] == 1)
+                else precomputed_text_rows
+            )
+            n_txt = int(t_rows.shape[0])
+            t_tok = None
+        else:
+            if text_embeds is None:
+                raise ValueError("Either text_embeds or precomputed_text_rows must be provided")
+            t_tok = text_embeds[0] if text_embeds.ndim == 3 else text_embeds
+            n_txt = int(t_tok.shape[0])
+
+        coords = build_coords_for_layout(layout, n_txt)
         v_out_tok, a_out_tok = self.forward_tokens(
             v_tok,
             a_tok,
@@ -1164,6 +1732,11 @@ class Magi2PreviewModel:
             layout=layout,
             use_sparse=use_sparse,
             q_tile=q_tile,
+            token_chunk=token_chunk,
+            precomputed_text_rows=precomputed_text_rows,
+            video_frame_t_norm=video_frame_t_norm,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
             eval_per_layer=eval_per_layer,
             capture_dict=capture_dict,
             capture_layers=capture_layers,
@@ -1174,6 +1747,151 @@ class Magi2PreviewModel:
         )
         pred_audio = a_out_tok[None, :, :]
         return pred_video, pred_audio
+
+    def forward_pair(
+        self,
+        video_latent: mx.array,
+        audio_latent: mx.array,
+        text_embeds_cond: mx.array | None = None,
+        text_embeds_uncond: mx.array | None = None,
+        *,
+        t_step: float,
+        layout: TokenLayout,
+        video_latent_uncond: mx.array | None = None,
+        audio_latent_uncond: mx.array | None = None,
+        precomputed_text_rows_cond: mx.array | None = None,
+        precomputed_text_rows_uncond: mx.array | None = None,
+        video_frame_t_norm: mx.array | None = None,
+        video_frame_t_norm_uncond: mx.array | None = None,
+        use_sparse: bool = True,
+        q_tile: int | None = None,
+        token_chunk: int | None = None,
+        use_chunked_adapters: bool = False,
+        adapter_chunk_size: int = 4096,
+        eval_per_layer: bool = True,
+    ) -> tuple[tuple[mx.array, mx.array], tuple[mx.array, mx.array]]:
+        """Run (cond, uncond) layer-by-layer so weights stay hot across CFG branches.
+
+        If ``video_frame_t_norm_uncond`` is ``None``, ``video_frame_t_norm`` is reused for the
+        unconditional branch (matching I2V ``lock_uncond=True`` / ``use_ref_for_uncond=True``).
+        Returns ``((pred_video_cond, pred_audio_cond), (pred_video_uncond, pred_audio_uncond))``.
+        """
+        t_norm = float(t_step) / float(self.config.num_train_timesteps)
+
+        v_tok_c = self.patchify_video(video_latent)
+        a_tok_c = audio_latent[0] if audio_latent.ndim == 3 else audio_latent
+        if precomputed_text_rows_cond is not None:
+            t_rows_c = (
+                precomputed_text_rows_cond[0]
+                if (precomputed_text_rows_cond.ndim == 3 and precomputed_text_rows_cond.shape[0] == 1)
+                else precomputed_text_rows_cond
+            )
+            n_txt_c = int(t_rows_c.shape[0])
+            t_tok_c = None
+        else:
+            if text_embeds_cond is None:
+                raise ValueError("Either text_embeds_cond or precomputed_text_rows_cond must be provided")
+            t_tok_c = text_embeds_cond[0] if text_embeds_cond.ndim == 3 else text_embeds_cond
+            n_txt_c = int(t_tok_c.shape[0])
+        coords_c = build_coords_for_layout(layout, n_txt_c)
+
+        v_lat_u = video_latent if video_latent_uncond is None else video_latent_uncond
+        a_lat_u = audio_latent if audio_latent_uncond is None else audio_latent_uncond
+        v_tok_u = v_tok_c if video_latent_uncond is None else self.patchify_video(v_lat_u)
+        a_tok_u = a_tok_c if audio_latent_uncond is None else (a_lat_u[0] if a_lat_u.ndim == 3 else a_lat_u)
+        if precomputed_text_rows_uncond is not None:
+            t_rows_u = (
+                precomputed_text_rows_uncond[0]
+                if (precomputed_text_rows_uncond.ndim == 3 and precomputed_text_rows_uncond.shape[0] == 1)
+                else precomputed_text_rows_uncond
+            )
+            n_txt_u = int(t_rows_u.shape[0])
+            t_tok_u = None
+        else:
+            if text_embeds_uncond is None:
+                raise ValueError("Either text_embeds_uncond or precomputed_text_rows_uncond must be provided")
+            t_tok_u = text_embeds_uncond[0] if text_embeds_uncond.ndim == 3 else text_embeds_uncond
+            n_txt_u = int(t_tok_u.shape[0])
+        coords_u = coords_c if n_txt_u == n_txt_c else build_coords_for_layout(layout, n_txt_u)
+        v_ft_u = video_frame_t_norm if video_frame_t_norm_uncond is None else video_frame_t_norm_uncond
+
+        h_c, rope_c, disp_c, _, n_vid_c, n_aud_c = self._prepare_branch_inputs(
+            v_tok_c,
+            a_tok_c,
+            t_tok_c,
+            coords_c,
+            t_norm=t_norm,
+            precomputed_text_rows=precomputed_text_rows_cond,
+            video_frame_t_norm=video_frame_t_norm,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+            eval_per_layer=eval_per_layer,
+        )
+        h_u, rope_u, disp_u, _, n_vid_u, n_aud_u = self._prepare_branch_inputs(
+            v_tok_u,
+            a_tok_u,
+            t_tok_u,
+            coords_u,
+            t_norm=t_norm,
+            precomputed_text_rows=precomputed_text_rows_uncond,
+            video_frame_t_norm=v_ft_u,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+            eval_per_layer=eval_per_layer,
+        )
+        if n_txt_u == n_txt_c:
+            rope_u = rope_c
+
+        selector = self.sparse_selector if use_sparse else None
+        for layer_idx in sorted(self.layers):
+            layer = self.layers[layer_idx]
+            h_c = layer(
+                h_c,
+                rope_c,
+                disp_c,
+                sparse_selector=selector,
+                layout=layout,
+                q_tile=q_tile,
+                token_chunk=token_chunk,
+            )
+            if eval_per_layer:
+                mx.eval(h_c)
+            h_u = layer(
+                h_u,
+                rope_u,
+                disp_u,
+                sparse_selector=selector,
+                layout=layout,
+                q_tile=q_tile,
+                token_chunk=token_chunk,
+            )
+            if eval_per_layer:
+                mx.eval(h_u)
+
+        v_out_c, a_out_c = self._postprocess_branch(
+            h_c,
+            disp_c,
+            n_vid_c,
+            n_aud_c,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+        )
+        v_out_u, a_out_u = self._postprocess_branch(
+            h_u,
+            disp_u,
+            n_vid_u,
+            n_aud_u,
+            use_chunked_adapters=use_chunked_adapters,
+            adapter_chunk_size=adapter_chunk_size,
+        )
+
+        pred_video_c = self.unpatchify_video(
+            v_out_c, layout.num_frames_lat, layout.lat_h, layout.lat_w
+        )
+        pred_video_u = self.unpatchify_video(
+            v_out_u, layout.num_frames_lat, layout.lat_h, layout.lat_w
+        )
+        return (pred_video_c, a_out_c[None, :, :]), (pred_video_u, a_out_u[None, :, :])
 
     @classmethod
     def expected_checkpoint_spec(cls, config: Magi2Config | None = None) -> dict[str, TensorSpec]:

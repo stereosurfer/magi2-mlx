@@ -2,6 +2,8 @@
 weights/
 golden_ref/
 outputs/
+data/
+upstream_ref/
 
 # Large model checkpoints & media artifacts
 *.safetensors
@@ -11,6 +13,8 @@ outputs/
 *.bin
 *.mp4
 *.wav
+*.npz
+*.tar
 *.tar.gz
 *.zip
 
@@ -26,6 +30,15 @@ build/
 dist/
 .venv/
 venv/
+
+# Test & internal artifacts
+_test_artifacts/
+_mock_run_out/
+.tmp_*
+drive_layout.json
+offline_weights_report.json
+parity_report.json
+verify_report.json
 
 # macOS & temporary files
 .DS_Store

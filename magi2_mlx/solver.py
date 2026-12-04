@@ -663,12 +663,16 @@ class AccelerationController:
         audio_cfg_rescale: float | None = None,
     ) -> tuple[mx.array, mx.array, AudioDriftReport]:
         """Produce `(v_cfg_video, v_cfg_audio, audio_report)` according to `plan`."""
-        is_accel = plan.mode != "full_cfg"
         eff_aud_rescale = cfg_rescale if audio_cfg_rescale is None else float(audio_cfg_rescale)
 
         if plan.mode == "taylor_forecast":
             v_cfg_video = self.video_taylor.predict(t_coord)
             v_cfg_audio = self.audio_taylor.predict(t_coord)
+            v_cfg_audio, audio_report = self.audio_guard.check_and_guard(
+                v_cfg_audio, is_accelerated_step=True
+            )
+            if audio_report.force_refresh:
+                self._force_next_full = True
         elif plan.mode == "cfg_cache":
             if pred_video_cond is None or pred_audio_cond is None:
                 raise ValueError("cfg_cache mode requires pred_video_cond and pred_audio_cond")
@@ -678,6 +682,16 @@ class AccelerationController:
             v_cfg_audio = self.audio_cfg_cache.combine(
                 pred_audio_cond, audio_cfg_scale, cfg_rescale=eff_aud_rescale
             )
+            # Guard before Taylor observation so drifted velocities never poison Taylor history.
+            v_cfg_audio, audio_report = self.audio_guard.check_and_guard(
+                v_cfg_audio, is_accelerated_step=True
+            )
+            if audio_report.force_refresh:
+                self._force_next_full = True
+            else:
+                self.video_taylor.observe(t_coord, v_cfg_video)
+                self.audio_taylor.observe(t_coord, v_cfg_audio)
+                self._last_full_taylor_step = plan.step_idx
         else:
             if (
                 pred_video_cond is None
@@ -694,13 +708,13 @@ class AccelerationController:
             )
             self.video_cfg_cache.update(plan.step_idx, pred_video_cond, pred_video_uncond)
             self.audio_cfg_cache.update(plan.step_idx, pred_audio_cond, pred_audio_uncond)
+            v_cfg_audio, audio_report = self.audio_guard.check_and_guard(
+                v_cfg_audio, is_accelerated_step=False
+            )
             self.video_taylor.observe(t_coord, v_cfg_video)
             self.audio_taylor.observe(t_coord, v_cfg_audio)
             self._last_full_taylor_step = plan.step_idx
+            if audio_report.force_refresh:
+                self._force_next_full = True
 
-        v_cfg_audio, audio_report = self.audio_guard.check_and_guard(
-            v_cfg_audio, is_accelerated_step=is_accel
-        )
-        if audio_report.force_refresh:
-            self._force_next_full = True
         return v_cfg_video, v_cfg_audio, audio_report

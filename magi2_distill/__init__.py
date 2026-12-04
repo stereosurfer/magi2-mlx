@@ -1,0 +1,65 @@
+# Copyright (c) 2026 SandAI / MAGI-2 Distillation Lab.
+# Apache-2.0.
+"""MAGI-2 few-step distillation package (rCM / DMD2 / Hybrid + EMA + AudioRMS)."""
+
+from .ema import EMALoRATracker
+from .lora_fixed import (
+    LORA_PRESETS,
+    NATIVE_GROUPS,
+    MultiSlotLoRAParametrization,
+    UPSTREAM_BUGGY_ALL_PATTERNS,
+    add_lora,
+    enable_native,
+    find_lora_targets,
+    load_adapter,
+    parse_adapter_metadata,
+    save_adapter,
+    set_active_slot,
+    set_slot_requires_grad,
+    slot_parameters,
+    trainable_state,
+    use_lora_slot,
+)
+from .objectives import (
+    AudioRMSLoss,
+    CFGTeacherConfig,
+    apply_cfg_rescale,
+    audio_rms_loss,
+    check_audio_rms_gate,
+    compute_audio_rms_rel_diff,
+    compute_cfg_teacher_velocity,
+    dmd2_critic_loss,
+    dmd2_generator_loss,
+    make_velocity_fn,
+    rcm_consistency_loss,
+)
+
+__all__ = [
+    "AudioRMSLoss",
+    "CFGTeacherConfig",
+    "EMALoRATracker",
+    "LORA_PRESETS",
+    "MultiSlotLoRAParametrization",
+    "NATIVE_GROUPS",
+    "UPSTREAM_BUGGY_ALL_PATTERNS",
+    "add_lora",
+    "apply_cfg_rescale",
+    "audio_rms_loss",
+    "check_audio_rms_gate",
+    "compute_audio_rms_rel_diff",
+    "compute_cfg_teacher_velocity",
+    "dmd2_critic_loss",
+    "dmd2_generator_loss",
+    "enable_native",
+    "find_lora_targets",
+    "load_adapter",
+    "make_velocity_fn",
+    "parse_adapter_metadata",
+    "rcm_consistency_loss",
+    "save_adapter",
+    "set_active_slot",
+    "set_slot_requires_grad",
+    "slot_parameters",
+    "trainable_state",
+    "use_lora_slot",
+]

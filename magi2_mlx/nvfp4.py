@@ -1,7 +1,7 @@
 """Bit-exact Colnb83 NVFP4 <-> MLX conversion and M5 NAX Multi-Head Latent MoE MLP."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import mlx.core as mx
@@ -10,6 +10,7 @@ import numpy as np
 NVFP4_GROUP_SIZE = 16
 _F4_MAX = 6.0
 _F8_MAX = 448.0
+_NVFP4_GSCALE_MULT = _F8_MAX * _F4_MAX
 
 
 def _e4m3_table_np() -> np.ndarray:
@@ -179,6 +180,52 @@ def swiglu7_interleaved(x: mx.array) -> mx.array:
     return (g * mx.sigmoid(1.702 * g) * (u + 1.0)).astype(x.dtype)
 
 
+@mx.compile
+def swiglu7_scaled(
+    gu_gate: mx.array,
+    gu_up: mx.array,
+    wg_s2_tok: mx.array,
+    wu_s2_tok: mx.array,
+) -> mx.array:
+    """Compiled SwiGLU-7 fusing per-expert scale2 multiplication before activation."""
+    g = mx.minimum(gu_gate.astype(mx.float32) * wg_s2_tok.astype(mx.float32), 7.0)
+    u = mx.clip(gu_up.astype(mx.float32) * wu_s2_tok.astype(mx.float32), -7.0, 7.0)
+    return (g * mx.sigmoid(1.702 * g) * (u + 1.0)).astype(gu_gate.dtype)
+
+
+@mx.compile
+def _moe_combine6(
+    y0: mx.array,
+    y1: mx.array,
+    y2: mx.array,
+    y3: mx.array,
+    y4: mx.array,
+    y5: mx.array,
+    p0: mx.array,
+    p1: mx.array,
+    p2: mx.array,
+    p3: mx.array,
+    p4: mx.array,
+    p5: mx.array,
+) -> mx.array:
+    """Compiled top_k=6 expert output weighted sum in float32."""
+    p0_ = p0[:, None] if p0.ndim == 1 else p0
+    p1_ = p1[:, None] if p1.ndim == 1 else p1
+    p2_ = p2[:, None] if p2.ndim == 1 else p2
+    p3_ = p3[:, None] if p3.ndim == 1 else p3
+    p4_ = p4[:, None] if p4.ndim == 1 else p4
+    p5_ = p5[:, None] if p5.ndim == 1 else p5
+    acc = (
+        y0.astype(mx.float32) * p0_.astype(mx.float32)
+        + y1.astype(mx.float32) * p1_.astype(mx.float32)
+        + y2.astype(mx.float32) * p2_.astype(mx.float32)
+        + y3.astype(mx.float32) * p3_.astype(mx.float32)
+        + y4.astype(mx.float32) * p4_.astype(mx.float32)
+        + y5.astype(mx.float32) * p5_.astype(mx.float32)
+    )
+    return acc if y0.dtype == mx.float32 else acc.astype(y0.dtype)
+
+
 @dataclass
 class NVFP4ExpertWeights:
     """Pre-packed NVFP4 expert weights for M5 NAX gather_qmm."""
@@ -193,6 +240,20 @@ class NVFP4ExpertWeights:
     num_total_experts: int
     d_head: int
     d_expert: int
+    wd_gscale: mx.array | None = None
+    _wd_s2_src: mx.array | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self.wd_gscale is None:
+            self.wd_gscale = self.wd_s2.astype(mx.float32) * _NVFP4_GSCALE_MULT
+        self._wd_s2_src = self.wd_s2
+
+    def get_wd_gscale(self) -> mx.array:
+        """Return float32 global_scale for W_down, recomputing if wd_s2 was reassigned."""
+        if self.wd_gscale is None or self.wd_s2 is not self._wd_s2_src:
+            self.wd_gscale = self.wd_s2.astype(mx.float32) * _NVFP4_GSCALE_MULT
+            self._wd_s2_src = self.wd_s2
+        return self.wd_gscale
 
     @classmethod
     def from_colinb83_packs(
@@ -206,6 +267,7 @@ class NVFP4ExpertWeights:
         wd_q, wd_s, wd_s2 = colinb83_file_to_mlx_nvfp4(*wd_pack)
         wgu_q = mx.concatenate([wg_q, wu_q], axis=1)
         wgu_s = mx.concatenate([wg_s, wu_s], axis=1)
+        wd_gscale = wd_s2 * _NVFP4_GSCALE_MULT
         num_total_experts = wg_q.shape[0]
         d_expert = wg_q.shape[1]
         d_head = wd_q.shape[1]
@@ -220,6 +282,7 @@ class NVFP4ExpertWeights:
             num_total_experts=num_total_experts,
             d_head=d_head,
             d_expert=d_expert,
+            wd_gscale=wd_gscale,
         )
 
     @classmethod
@@ -245,7 +308,8 @@ class NVFP4ExpertWeights:
         del wd_bf16
 
         ones = mx.ones((num_total_experts,), dtype=mx.float32)
-        mx.eval(ones)
+        wd_gscale = ones * _NVFP4_GSCALE_MULT
+        mx.eval(ones, wd_gscale)
         return cls(
             wgu_q=wgu_q,
             wgu_s=wgu_s,
@@ -257,6 +321,7 @@ class NVFP4ExpertWeights:
             num_total_experts=num_total_experts,
             d_head=d_head,
             d_expert=d_expert,
+            wd_gscale=wd_gscale,
         )
 
     @classmethod
@@ -281,6 +346,7 @@ class NVFP4ExpertWeights:
             num_total_experts=num_total_experts,
             d_head=d_head,
             d_expert=d_expert,
+            wd_gscale=tiny_f32,
         )
 
 
@@ -306,7 +372,7 @@ class NVFP4MoEMLP:
         w_split: mx.array | None = None,
         w_merge: mx.array | None = None,
         shared_weights: dict[str, mx.array] | None = None,
-        eval_per_chunk: bool = True,
+        eval_per_chunk: bool = False,
     ) -> None:
         self.experts = experts
         self.num_heads = num_heads
@@ -336,18 +402,19 @@ class NVFP4MoEMLP:
         head_idx: int,
     ) -> mx.array:
         slen, d_head = x_chunk.shape
+        if slen == 0:
+            return mx.zeros((0, d_head), dtype=x_chunk.dtype)
         top_k = e_idx_chunk.shape[1]
         d_exp = self.experts.d_expert
         base = head_idx * self.experts_per_head
         end = base + self.experts_per_head
 
         e_flat = e_idx_chunk.reshape(-1).astype(mx.uint32)
-        p_flat = probs_chunk.reshape(-1).astype(mx.float32)
-
         order = mx.argsort(e_flat)
-        inv_order = mx.argsort(order)
+        inv = mx.zeros_like(order)
+        inv[order] = mx.arange(order.size, dtype=order.dtype)
         e_sorted = e_flat[order]
-        tok_ids = mx.repeat(mx.arange(slen, dtype=mx.uint32), top_k)[order]
+        tok_ids = order // top_k
         x_g = x_chunk[tok_ids][:, None, :]
 
         wgu_q = self.experts.wgu_q[base:end]
@@ -356,7 +423,7 @@ class NVFP4MoEMLP:
         wu_s2 = self.experts.wu_s2[base:end]
         wd_q = self.experts.wd_q[base:end]
         wd_s = self.experts.wd_s[base:end]
-        wd_s2 = self.experts.wd_s2[base:end]
+        wd_gscale = self.experts.get_wd_gscale()[base:end]
 
         gu = mx.gather_qmm(
             x_g,
@@ -372,9 +439,12 @@ class NVFP4MoEMLP:
             sorted_indices=True,
         )[:, 0, :]
 
-        g_raw = gu[:, :d_exp] * wg_s2[e_sorted][:, None].astype(x_chunk.dtype)
-        u_raw = gu[:, d_exp:] * wu_s2[e_sorted][:, None].astype(x_chunk.dtype)
-        act = swiglu7_split(g_raw, u_raw)
+        act = swiglu7_scaled(
+            gu[:, :d_exp],
+            gu[:, d_exp:],
+            wg_s2[e_sorted][:, None],
+            wu_s2[e_sorted][:, None],
+        )
 
         down = mx.gather_qmm(
             act[:, None, :],
@@ -387,11 +457,30 @@ class NVFP4MoEMLP:
             group_size=NVFP4_GROUP_SIZE,
             bits=4,
             mode="nvfp4",
+            global_scale=wd_gscale,
             sorted_indices=True,
         )[:, 0, :]
 
-        eff_prob = (p_flat[order] * wd_s2[e_sorted]).astype(x_chunk.dtype)[:, None]
-        out_chunk = mx.sum((down * eff_prob)[inv_order].reshape(slen, top_k, d_head), axis=1)
+        y_unperm = down[inv].reshape(slen, top_k, d_head)
+        if top_k == 6:
+            p = probs_chunk.astype(mx.float32)
+            out_chunk = _moe_combine6(
+                y_unperm[:, 0, :],
+                y_unperm[:, 1, :],
+                y_unperm[:, 2, :],
+                y_unperm[:, 3, :],
+                y_unperm[:, 4, :],
+                y_unperm[:, 5, :],
+                p[:, 0:1],
+                p[:, 1:2],
+                p[:, 2:3],
+                p[:, 3:4],
+                p[:, 4:5],
+                p[:, 5:6],
+            )
+        else:
+            p = probs_chunk.astype(mx.float32)[:, :, None]
+            out_chunk = mx.sum(y_unperm.astype(mx.float32) * p, axis=1).astype(x_chunk.dtype)
         if self.eval_per_chunk:
             mx.eval(out_chunk)
         return out_chunk
@@ -419,6 +508,20 @@ class NVFP4MoEMLP:
                 )
             )
         return mx.concatenate(parts, axis=0)
+
+    def forward_all_heads(
+        self,
+        x_heads: mx.array,
+        part_idx: mx.array,
+        probs: mx.array,
+    ) -> mx.array:
+        """Run NVFP4 MoE across all latent heads from [S, num_heads, d_head] -> [S, num_heads * d_head]."""
+        xt = mx.contiguous(x_heads.transpose(1, 0, 2))
+        head_outs = [
+            self.forward_head(xt[h], part_idx[h], probs[h], head_idx=h)
+            for h in range(self.num_heads)
+        ]
+        return mx.concatenate(head_outs, axis=1)
 
     def route(self, x_heads: mx.array) -> tuple[mx.array, mx.array]:
         """Multi-head sigmoid top-k router with optional aux-free expert_bias.
@@ -454,11 +557,7 @@ class NVFP4MoEMLP:
         x_heads = moe_in.reshape(S, self.num_heads, d_head)
         part_idx, probs = self.route(x_heads)
 
-        head_outs = [
-            self.forward_head(x_heads[:, h, :], part_idx[h], probs[h], head_idx=h)
-            for h in range(self.num_heads)
-        ]
-        moe_cat = mx.stack(head_outs, axis=1).reshape(S, dim)
+        moe_cat = self.forward_all_heads(x_heads, part_idx, probs)
         out = mx.matmul(moe_cat, self.w_merge.T) if self.w_merge is not None else moe_cat
 
         if self.shared_weights is not None:
