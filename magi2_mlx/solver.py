@@ -537,7 +537,7 @@ class StepPlan:
     """Execution plan emitted by AccelerationController for a denoising step."""
 
     step_idx: int
-    mode: Literal["full_cfg", "cfg_cache", "taylor_forecast"]
+    mode: Literal["full_cfg", "cfg_cache", "taylor_forecast", "unguided"]
     run_cond: bool
     run_uncond: bool
     use_taylor_video: bool
@@ -561,12 +561,14 @@ class AccelerationController:
         cfg_cache_warmup: int = 2,
         cfg_cache_interval: int = 2,
         audio_guard: AudioRMSDriftGuard | None = None,
+        unguided: bool = False,
     ) -> None:
         self.enable_taylor = enable_taylor
         self.taylor_warmup = taylor_warmup
         self.taylor_skip_interval = max(1, taylor_skip_interval)
         self.tail_full_start = tail_full_start
         self.enable_cfg_cache = enable_cfg_cache
+        self.unguided = bool(unguided)
 
         audio_order = taylor_order if taylor_audio_order is None else int(taylor_audio_order)
         self.video_taylor = TaylorSeerForecaster(order=taylor_order, damping_o2=taylor_damping_o2)
@@ -587,13 +589,16 @@ class AccelerationController:
         self._force_next_full = False
 
     def plan_step(self, step_idx: int) -> StepPlan:
+        full_mode: Literal["full_cfg", "unguided"] = "unguided" if self.unguided else "full_cfg"
+        need_uncond = not self.unguided
+
         if self.tail_full_start is not None and step_idx >= self.tail_full_start:
             self._force_next_full = False
             return StepPlan(
                 step_idx=step_idx,
-                mode="full_cfg",
+                mode=full_mode,
                 run_cond=True,
-                run_uncond=True,
+                run_uncond=need_uncond,
                 use_taylor_video=False,
                 use_taylor_audio=False,
             )
@@ -602,9 +607,9 @@ class AccelerationController:
             self._force_next_full = False
             return StepPlan(
                 step_idx=step_idx,
-                mode="full_cfg",
+                mode=full_mode,
                 run_cond=True,
-                run_uncond=True,
+                run_uncond=need_uncond,
                 use_taylor_video=False,
                 use_taylor_audio=False,
             )
@@ -626,7 +631,8 @@ class AccelerationController:
             )
 
         if (
-            self.enable_cfg_cache
+            not self.unguided
+            and self.enable_cfg_cache
             and self.video_cfg_cache.should_use_cache(step_idx)
             and self.audio_cfg_cache.should_use_cache(step_idx)
         ):
@@ -641,9 +647,9 @@ class AccelerationController:
 
         return StepPlan(
             step_idx=step_idx,
-            mode="full_cfg",
+            mode=full_mode,
             run_cond=True,
-            run_uncond=True,
+            run_uncond=need_uncond,
             use_taylor_video=False,
             use_taylor_audio=False,
         )
@@ -692,6 +698,19 @@ class AccelerationController:
                 self.video_taylor.observe(t_coord, v_cfg_video)
                 self.audio_taylor.observe(t_coord, v_cfg_audio)
                 self._last_full_taylor_step = plan.step_idx
+        elif plan.mode == "unguided":
+            if pred_video_cond is None or pred_audio_cond is None:
+                raise ValueError("unguided mode requires pred_video_cond and pred_audio_cond")
+            v_cfg_video = pred_video_cond.astype(mx.float32)
+            v_cfg_audio = pred_audio_cond.astype(mx.float32)
+            v_cfg_audio, audio_report = self.audio_guard.check_and_guard(
+                v_cfg_audio, is_accelerated_step=False
+            )
+            self.video_taylor.observe(t_coord, v_cfg_video)
+            self.audio_taylor.observe(t_coord, v_cfg_audio)
+            self._last_full_taylor_step = plan.step_idx
+            if audio_report.force_refresh:
+                self._force_next_full = True
         else:
             if (
                 pred_video_cond is None

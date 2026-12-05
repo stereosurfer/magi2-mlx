@@ -327,6 +327,8 @@ def resolve_accel_config(
 def build_accel_controller(
     args_or_preset: argparse.Namespace | str,
     steps: int | None = None,
+    *,
+    unguided: bool = False,
 ) -> AccelerationController:
     """Build an `AccelerationController` from an `--accel-preset` name or CLI args."""
     cfg = resolve_accel_config(args_or_preset, steps=steps)
@@ -342,6 +344,7 @@ def build_accel_controller(
         cfg_cache_warmup=cfg["cfg_cache_warmup"],
         cfg_cache_interval=cfg["cfg_cache_interval"],
         audio_guard=AudioRMSDriftGuard(),
+        unguided=unguided,
     )
 
 
@@ -851,11 +854,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
     use_chunked_adapters = bool(getattr(args, "use_chunked_adapters", False)) or (resolution == "540p")
     use_forward_pair = bool(getattr(args, "forward_pair", False))
     wired_limit_gib = float(getattr(args, "wired_limit_gib", 92.0))
+    min_avail_gib = float(getattr(args, "min_avail_gib", 16.0))
     sparse_mode = getattr(args, "sparse_mode", "self_block")
     sparse_warmup_steps = int(getattr(args, "sparse_warmup_steps", 6))
     sparse_local_radius = _parse_local_radius(getattr(args, "sparse_local_radius", "0,1,1"))
     lora_adapter_path = getattr(args, "lora_adapter", "")
     lora_scale = float(getattr(args, "lora_scale", 1.0))
+    lora_native_blend = float(getattr(args, "lora_native_blend", 1.0))
     profile = _build_sparse_profile(
         args.preset,
         resolution=resolution,
@@ -869,7 +874,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     wd_probe = _make_watchdog_probe(
         swap_start_mb=swap_start_mb,
         max_swap_delta_mb=4096.0,
-        allow_warn_avail_gib=20.0,
+        allow_warn_avail_gib=max(min_avail_gib + 4.0, 14.0),
         raw_pressure_max=raw_pressure_max,
         warn_counter=warn_counter,
     )
@@ -913,7 +918,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
     with _mlx_wired_guard(wired_limit_gib), RuntimeMemoryWatchdog(
         on_trip=_hard_abort_watchdog,
         label=f"generate-{resolution}",
-        min_available_gib=16.0,
+        min_available_gib=min_avail_gib,
         interval_s=0.5,
         probe=wd_probe,
     ) as wd:
@@ -939,7 +944,8 @@ def cmd_generate(args: argparse.Namespace) -> int:
                 )
             mx.clear_cache()
         else:
-            txt = _load_st_mx(TEXT_EMBEDS_PATH, keys=["text_embed_cond", "text_embed_uncond"])
+            te_path = Path(getattr(args, "text_embeds", "") or TEXT_EMBEDS_PATH)
+            txt = _load_st_mx(te_path, keys=["text_embed_cond", "text_embed_uncond"])
             txt_cond = txt["text_embed_cond"].astype(mx.float32)
             txt_uncond = txt["text_embed_uncond"].astype(mx.float32)
 
@@ -955,11 +961,21 @@ def cmd_generate(args: argparse.Namespace) -> int:
         _install_sparse_profile(model, profile)
         adapter_handle: AppliedAdapterHandle | None = None
         if lora_adapter_path:
-            adapter_handle = apply_adapter(model, lora_adapter_path, alpha_scale=lora_scale)
+            adapter_handle = apply_adapter(
+                model,
+                lora_adapter_path,
+                alpha_scale=lora_scale,
+                native_blend=lora_native_blend,
+                retain_base_snapshot=False,
+            )
             print(f"[generate] Applied LoRA adapter: {adapter_handle.summary()}", flush=True)
         t_load = time.perf_counter() - t_load0
         p_loaded, avail_loaded, swap_d_loaded = _check_vm_pressure_ok(
-            "generate-loaded", swap_start_mb=swap_start_mb, warn_counter=warn_counter
+            "generate-loaded",
+            min_avail_gib=min_avail_gib,
+            allow_warn_avail_gib=max(min_avail_gib + 4.0, 14.0),
+            swap_start_mb=swap_start_mb,
+            warn_counter=warn_counter,
         )
         raw_pressure_max[0] = max(raw_pressure_max[0], p_loaded)
         print(
@@ -1025,8 +1041,12 @@ def cmd_generate(args: argparse.Namespace) -> int:
         )
         v_cfgs, a_cfgs = precalculate_cfg(v_sched.timesteps, gen_layout.num_frames_lat, cfg_conf)
 
+        is_unguided = (
+            abs(float(args.video_cfg) - 1.0) <= 1e-6
+            and abs(float(args.audio_cfg) - 1.0) <= 1e-6
+        )
         accel_cfg = resolve_accel_config(args, steps=args.steps)
-        ctrl = build_accel_controller(args, steps=args.steps)
+        ctrl = build_accel_controller(args, steps=args.steps, unguided=is_unguided)
         use_sparse = profile is not None
         step_logs: list[dict[str, Any]] = []
         nfe_total = 0
@@ -1149,7 +1169,11 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
             dt_s = time.perf_counter() - ts0
             p_cur, avail_cur, swap_d_cur = _check_vm_pressure_ok(
-                f"step-{s_idx}", swap_start_mb=swap_start_mb, warn_counter=warn_counter
+                f"step-{s_idx}",
+                min_avail_gib=min_avail_gib,
+                allow_warn_avail_gib=max(min_avail_gib + 4.0, 14.0),
+                swap_start_mb=swap_start_mb,
+                warn_counter=warn_counter,
             )
             raw_pressure_max[0] = max(raw_pressure_max[0], p_cur)
             act_g = mx.get_active_memory() / (1024**3)
@@ -1205,6 +1229,10 @@ def cmd_generate(args: argparse.Namespace) -> int:
         "sparse_warmup_steps": sparse_warmup_steps,
         "sparse_local_radius": list(sparse_local_radius),
         "lora_adapter": (adapter_handle.summary() if adapter_handle is not None else None),
+        "unguided": is_unguided,
+        "text_embeds_source": (
+            "live_prompt" if prompt_str else str(Path(getattr(args, "text_embeds", "") or TEXT_EMBEDS_PATH))
+        ),
         "accel_preset": accel_cfg["accel_preset"],
         "taylor_mode": accel_cfg["taylor_mode"],
         "seconds": args.seconds,
@@ -1577,9 +1605,11 @@ def main() -> int:
     p_gen.add_argument("--use-chunked-adapters", action="store_true")
     p_gen.add_argument("--cache-limit-gib", type=float, default=12.0)
     p_gen.add_argument("--wired-limit-gib", type=float, default=92.0, help="Pin Metal residency set limit in GiB (0=disabled)")
+    p_gen.add_argument("--min-avail-gib", type=float, default=16.0, help="Runtime watchdog minimum available RAM floor in GiB")
     p_gen.add_argument("--forward-pair", action="store_true", help="Run cond/uncond paired per layer (best for SSD streaming; sequential is faster when full-resident)")
     p_gen.add_argument("--prompt", default="", help="Live text prompt (requires --text-encoder-dir)")
     p_gen.add_argument("--prompt-file", default="", help="Path to UTF-8 text or structured JSON prompt file (requires --text-encoder-dir)")
+    p_gen.add_argument("--text-embeds", default="", help="Optional .safetensors path with precomputed text_embed_cond/text_embed_uncond")
     p_gen.add_argument("--save-text-embeds", default="", help="Optional .safetensors path to save BF16 text_embed_cond/text_embed_uncond for downstream Refiner reuse")
     p_gen.add_argument("--negative-prompt", default="", help="Negative prompt (defaults to DEFAULT_NEGATIVE_PROMPT)")
     p_gen.add_argument("--text-encoder-dir", default="", help="Path to Qwen3.5 text_encoder weights dir")
@@ -1593,6 +1623,7 @@ def main() -> int:
     p_gen.add_argument("--sparse-local-radius", default="0,1,1", help="Comma-separated 't,h,w' mandatory local radius for self_block sparse attention")
     p_gen.add_argument("--lora-adapter", default="", help="Optional path to magi2-adapter-v1 .safetensors LoRA/native adapter")
     p_gen.add_argument("--lora-scale", type=float, default=1.0, help="Runtime LoRA multiplier (default: 1.0)")
+    p_gen.add_argument("--lora-native-blend", type=float, default=1.0, help="Runtime blend factor for native parameter overrides (default: 1.0)")
     p_gen.add_argument(
         "--accel-preset",
         choices=["off", "quality", "balanced", "fast"],

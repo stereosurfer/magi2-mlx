@@ -1,6 +1,6 @@
 **語言切換：** [English](BENCHMARKS.md) | [繁體中文](BENCHMARKS.zh-TW.md) | [返回首頁](../README.zh-TW.md)
 
-# MAGI-2 MLX 實測基準與工程發現（Wave 1 → Wave 3）
+# MAGI-2 MLX 實測基準與工程發現（Wave 1 → v0.3.0 研究完結）
 
 - **測試硬體**：Apple M5 Max（`applegpu_g17s`、128 GB 統一記憶體、具備硬體 NAX、`max_recommended_working_set_size = 115,448,725,504 bytes` = `107.52 GiB`、`iogpu.wired_limit_mb = 0`）。*（以下數據皆實測於 M5 Max；M1–M4 Max／Ultra 不具硬體 NAX，會退回一般 Metal shader 路徑且尚未實測。）*
 - **執行環境**：Python `3.14.10`、`mlx 0.32.5`（`mlx-metal 0.32.5`），推論期純 MLX、零 PyTorch 執行依賴
@@ -72,11 +72,75 @@
 | --- | --- | --- |
 | **`Qwen3.5-27B-OptiQ-4bit` 串流 Text Encoder** | `16.70 GB` 轉為 62 層 16 KiB 對齊分片（`207` 個 8-bit 投影覆寫 + 8-bit embed，`source_norms_pre_added=True`） | 修正預加 `+1.0` 重複加權後轉檔 **`7.474 s`**；盲測對齊上游 BF16 黃金向量：**`fox_cond cos = 0.982954`**（`rms ratio = 0.9883`）、**`neg_uncond cos = 0.990323`**（`rms ratio = 0.9954`）；實編碼 `[11, 5120] bfloat16` **`1.969 s`**（init `0.224 s` + encode `1.744 s`），峰值僅 **`0.7719 GiB`** |
 | **純 MLX `Wan2.2` I2V Encoder** | `Wan2.2_VAE.pth`（`2.82 GB`，`86/196` encoder keys `strict=True`） | FP32 `T=1 rel_l2 = 2.60e-5`（`T=5: 2.73e-5`）；`[256×448]` 載入＋編碼 **`0.251 s`**（峰值 `2.6721 GiB`） |
-| **`1080p@25fps` Refiner（`6.72B` 30 層 Window-Local GQA）** | `weights/ckpt/refiner`（`13.48 GB`、3 shards、`280/280` tensors `strict=True`） | 單元對齊 `9/9 PASS`（`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`）；`1920×1088@25fps` 5 步 MP4 管線 **`2,427.476 s`**（Stage 1 `57.865 s` / Stage 2 `2,242.931 s` / Stage 3 `126.599 s`），峰值鎖定在 **`46.492 GiB`**（`0` swap）。*(註：首測直接拿壓縮過的 272p MP4 以 `bf16` 重編碼造成低光閃爍，待改接 clean `540p` latent 直通。)* |
+| **`1080p@25fps` Refiner（`6.72B` 30 層 Window-Local GQA）** | `weights/ckpt/refiner`（`13.48 GB`、3 shards、`280/280` tensors `strict=True`） | 單元對齊 `9/9 PASS`（`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`）；`1920×1088@25fps` 5 步 MP4 管線 **`2,427.476 s`**（Stage 1 `57.865 s` / Stage 2 `2,242.931 s` / Stage 3 `126.599 s`），峰值鎖定在 **`46.492 GiB`**（`0` swap）。*(註：首測直接拿壓縮過的 272p MP4 以 `bf16` 重編碼造成低光閃爍；於 `pipeline.py` 補上 `--input-latent` ＋ 25fps FP32 解碼封裝留待社群接手。)* |
 
 ---
 
-## 五、八個關鍵工程踩坑與技術轉折
+## 五、雲端蒸餾（A100-80GB `G1/G2`）與本機 M5 Max 16 組 `G3` 隔離覆盤
+
+### 5.1 雲端 `G1/G2 v1` 訓練數據（`Colab A100-SXM4-80GB`, `magi2_distill/`）
+- **資料集與離線快取**：精選 `100` 支 CC-BY/CC0 公開片段（`65` 個獨立來源、單源 `<= 2` 支、80% 實拍 / 20% 動畫、272p `2.0 s` 片段搭配人工逐片標註），以 62 層串流文字編碼器離線快取完成（`anchor_max_abs_diff = 0.0`）。
+- **Ampere SM 80 NVFP4 補丁**：補上純 Triton `uint8` E4M3FN 位元解碼（`0 diff` 位元等價）與 Python 3.13 `TORCH_COMPILE_DISABLE=1` 守衛，讓無硬體 FP8 的 A100-80GB 順利跑過單卡訓練（`G1a = 40.55 GiB`、`G1c = 37.54 GiB` PASS）。
+- **單前向融合 `rCM + DMD2`（`dmd_every=2`, `rank=16`, `alpha=16`, `344` 個 LoRA + `838` 個原生張量）**：單步耗時自 `288.8 s` 壓至 **`151.21 s/step`**（峰值 VRAM `37.99 GiB`），穩跑 **`350/400` 步**後因驗證停滯自動收尾（G2 實耗 `195.81 CU`，整場活動合計 `227.43 CU`）：
+  - 單步驗證（`sigma=0.5`）：最佳 **step 150 `val_loss = 0.5072`**（`val_audio_rms_rel_diff = -3.64%`），**step 350 `val_loss = 0.5152`**（`+4.39%`、`gate_pass = True`）。
+  - **核心教訓**：單步 `sigma=0.5` 驗證過關**完全不代表**多步真實採樣品質過關——一回到 M5 Max 本機實機展開即現形（見下表）。
+
+### 5.2 本機 M5 Max `G3` 16 組根因隔離實測（`272p 5s/2s` 與 `540p 5s`，真 1-NFE 無 CFG）
+以下全數採用 `v0.3.0` 本機修復（`magi2_mlx/solver.py` 真 1-NFE 無 CFG ＋ `magi2_accel_ext/lora_mlx.py` `retain_base_snapshot=False` 零額外記憶體原地合併、`0.0 MB` swap）：
+
+| 測試組與幾何規格 | 採樣器 / 步數（NFE） | 適配器參數 | 降噪耗時（加速倍率） | 峰值 MLX 記憶體 | `video_clip_pct` | `lat_a_rms` vs. 40 步 | 音訊 WAV vs. 40 步 | 視覺與診斷結論 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`dense_off` 基準（`272p 5s`）** | UniPC-2 / 40s（80 NFE） | 無（CFG 5/7） | `422.49 s`（`1.00×`） | `69.02 GiB` | — | `0.00%` | `0.00%`（`-55.5 dB`） | 乾淨參考基準 |
+| **`base_unguided_16s`（`272p 5s`）** | UniPC-2 / 16s（16 NFE） | 無（CFG 1/1） | `75.63 s`（`5.59×`） | `69.01 GiB` | `2.98%` | `-10.66%` | `-29.09%` | 乾淨無失真，未加 CFG 偏柔 |
+| **`step150_unguided_16s`（`272p 5s`）** | UniPC-2 / 16s（16 NFE） | `s150`, `scale=1.0`, `nat=1.0` | `72.04 s`（`5.86×`） | `69.01 GiB` | **`11.97%`** | **`+64.71%`** | `-79.28%` | 嚴重過飽和；第 150 步前就已烤糊 |
+| **`step350_unguided_16s`（`272p 5s`）** | UniPC-2 / 16s（16 NFE） | `s350`, `scale=1.0`, `nat=1.0` | `86.77 s`（`4.87×`） | `69.01 GiB` | **`13.28%`** | **`+63.25%`** | `-72.11%` | 嚴重對比過衝與音訊潛空間暴衝 |
+| **`step350_unguided_12s`（`272p 5s`）** | UniPC-2 / 12s（12 NFE） | `s350`, `scale=1.0`, `nat=1.0` | `64.28 s`（`6.57×`） | `69.01 GiB` | **`13.20%`** | **`+58.80%`** | `-77.89%` | 12 步過飽和現象完全相同 |
+| **`iso_nativeonly_5s`（`272p 5s`）** | UniPC-2 / 16s（16 NFE） | `s350`, `scale=0.0`, `nat=1.0` | `74.9 s`（`5.64×`） | `69.01 GiB` | **`3.31%`** | `-8.55%` | `-19.46%` | **完全乾淨自然**——證實 MLX 載入與 838 組原生鍵（`cos=0.9999–1.0000`）100% 無錯 |
+| **`iso_sc020_5s`（`272p 5s`）** | UniPC-2 / 16s（16 NFE） | `s350`, `scale=0.20`, `nat=0.20` | `80.4 s`（`5.25×`） | `69.01 GiB` | **`4.29%`** | **`+2.79%`** | `-44.83%` | `G2 v1` 在 272p 雪狐上的唯一自然甜蜜點 |
+| **`iso_s350_unipc16_2s`（`272p 2s`, 訓練同長）** | UniPC-2 / 16s（16 NFE） | `s350`, `scale=1.0`, `nat=1.0` | `34.3 s` | `69.01 GiB` | **`17.09%`** | **`+74.79%`** | **`+490.99%`** | **鐵證一槍斃命**：退回完全同長的 `2.0 s` 反而更糊更爆，證實元兇是訓練 Loss 而非時長外推 |
+| **`cm_8s_sh5`（`272p 5s`）** | CM-ReNoise / 8s（8 NFE） | `s350`, `scale=1.0`, `nat=1.0` | **`35.82 s`（`11.8×`）** | `69.01 GiB` | `4.91%` | `-6.82%` | **`-97.54%`**（`-87.7 dB`） | `f030` 乾淨不糊，但 `f060` 偏青且隨機重加噪使 AudioVAE 塌成靜音 |
+| **`iso_s350_cm8_eulaud_2s`（`272p 2s`）** | 視訊 CM8 + 音訊 Euler8（8 NFE） | `s350`, `scale=1.0`, `nat=1.0` | **`16.8 s`** | `69.01 GiB` | **`4.89%`** | `+57.87%` | **`-28.51%`** | **解耦突破**：保留清晰視訊同時把音訊救回正常響度 |
+| **`portrait_540p_5s_sc020_16s`（`540p 5s`）** | UniPC-2 + `sb_balanced`（`warmup=4`）/ 16s（16 NFE） | `s350`, `scale=0.20`, `nat=0.20` | **`406.9 s`（`6.78 分`, 比 40 步快 `3.08×`）** ＋ `9.20 s` 解碼 | **`70.37 GiB`** | `2.13%` | — | **`-3.45%`**（`raw -30.22 dB`） | 縮圖看似自然，但 2.2× 局部放大暴露額頭噪點斑、項鍊消失與紋理糊化（見第六節） |
+
+<p align="center">
+  <img src="../assets/g3_distill_isolation_f24.jpg" width="840" alt="272p 雪狐 G3 蒸餾 5 格根因隔離對照圖" />
+</p>
+
+---
+
+## 六、同題 `540p` 局部追蹤放大三方對打（vs. MiniMax H3）與止步 `v0.3.0` 決策
+
+最初單看 `portrait_540p_5s_sc020_16s.mp4`（`6.78 分鐘`）的整圖縮圖時，我們一度以為跨解析度蒸餾已經非常成功。直到改用嚴格的 **2.2×–2.5× 重點區域追蹤放大圖**（說話高峰連續 4 幀臉眼嘴、手部觸碰向日葵 4 幀、針織／項鍊／花瓣與背景高頻紋理，並搭配實聽與 FFT 頻譜分析），並拿完全相同的 5 秒花市人像英語對白題目（`"Look at these colors, the whole market smells like summer!"`）在同台 M5 Max 128 GB 上與 **MiniMax H3（`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4）** 正面對打後，結果徹底翻轉了原本的投入評估：
+
+| 實測指標（同台 M5 Max 128 GB、`896×512` 5 秒花市人像英語對白） | **MiniMax H3（`pi-H3 1.5 4-step DWD`）** | **MAGI-2 MLX 40 步（`sb_balanced + accel_balanced`）** | **MAGI-2 MLX 16 步蒸餾（`G2 v1`, `scale=0.20`）** |
+| --- | --- | --- | --- |
+| **端到端生成耗時** | **`62.05 s`（`1.03 分`）** | `1,254.40 s`（`20.91 分`）＋ `8.73 s` 解碼 | `406.9 s`（`6.78 分`）＋ `9.20 s` 解碼 |
+| **峰值 GPU / 統一記憶體** | **`~8.6 GiB`**（INT8 Attn 快取，階段峰值 `9.8 GiB`） | `70.37 GiB`（`0.0 MB` swap） | `70.37 GiB`（`0.0 MB` swap，零額外 LoRA 記憶體） |
+| **原生幀率與音訊格式** | **`24 fps`（`124` 幀、`5.17 s`）** / `32 kHz` 立體聲 | `12.5 fps`（`61` 幀、`5.0 s`） / `44.1 kHz` 立體聲 | `12.5 fps`（`61` 幀、`5.0 s`） / `44.1 kHz` 立體聲 |
+| **音訊響度與 `8–16 kHz` 高頻空氣感** | **`-17.87 dB`**，開頭自然輕笑吸氣＋語氣生動有感染力（`8–16 kHz`：`0.22%`） | `-31.0 dB`（`raw -29.92 dB`），**`8–16 kHz` 空氣感最高（`0.63%`）**，語氣偏平 | `-31.0 dB`（`raw -30.22 dB`），聽得懂但 **`8–16 kHz` 崩降 `6×` 僅剩 `0.10%`**（比 32 kHz H3 更悶） |
+| **2.2× 連續 4 幀臉部與嘴型** | **勝出**：啞光實拍膚質、說話「oo／ah」圓唇與自然眨眼眼神演繹到位 | 單幀髮絲睫毛極銳利，但膚質偏 AI 亮面感且說話高峰連 4 幀嘴角幾乎定格 | **放大現形**：額頭中央 6 幀固定出現褐色噪點斑、唇齒邊界糊化 |
+| **2.3× 4 幀手部觸花追蹤** | **勝出**：右手自然伸入 → 輕觸花瓣 → 流暢收回出鏡（帶 24 fps 動態模糊） | 手指與花蕊單幀如單眼照，但手摸上去後像雕像定格 | 手指蠟化定格；粉紅牡丹融成深色邊緣紫紅蠟塊 |
+| **2.2× 針織、項鍊與背景紋理** | 黃色針織、綠松石項鍊、花束與散景自然（略帶 4 步微柔焦） | **勝出（靜態微銳度王）**：針織紋、項鍊、向日葵籽與背景鬱金香全如單眼照 | 針織變糊塊、**綠松石項鍊消失**、背景花籃融成油畫色塊 |
+
+| 說話高峰連續 4 幀臉眼嘴放大（`showdown_roi_lipsync_consec.jpg`） | 手部觸碰向日葵 4 幀追蹤放大（`showdown_roi_hand_bouquet.jpg`） |
+| :---: | :---: |
+| <img src="../assets/showdown_roi_lipsync_consec.jpg" width="440" alt="2.2倍放大連續4幀臉部與嘴型三方對照" /> | <img src="../assets/showdown_roi_hand_bouquet.jpg" width="440" alt="2.3倍放大4幀手部觸碰向日葵三方對照" /> |
+
+<p align="center">
+  <img src="../assets/showdown_roi_textures.jpg" width="660" alt="2.2倍放大髮絲、黃色針織、綠松石項鍊、花束與背景鬱金香三方對照" />
+</p>
+
+### 決策理由與留給社群的五個明確缺口
+由於 MAGI-2 Preview 背負 **`66.9 GiB` NVFP4 114B MoE 權重體量**，Apple Silicon 統一記憶體頻寬直接鎖死了本機加速上限——就算修好 `G2 v2` 壓到 8–12 步，也仍需約 `3.5–5 分鐘`、`70 GiB`、`12.5 fps`，在日常影音產製上無法取代輕量 4 步原生 Metal 引擎（`~1 分鐘`、`~8.6 GiB`、`24 fps`）；而 `6.72B` Refiner（`~40 分鐘`）綁死於 Wan2.2 48 通道潛空間，也無法外溢給其他引擎共用。因此我們選擇在 **`v0.3.0`** 完整收尾，並把剩下的五個洞交棒給有興趣的社群朋友：
+1. **修好 `G2 v2` 少步蒸餾目標函數**（`magi2_distill/objectives.py`, `train_distill.py`）：限幅或移除 `hybrid_student_loss`／`dmd2_generator_loss` 中會塌縮的 `norm_v`／`norm_a` 分母、將 0-token `empty_ctx` 換成 `DEFAULT_NEGATIVE_PROMPT`、加上 `audio_cfg_rescale >= 0.5`、混訓 `2s–5s`，並以真實 8–16 步局部放大展開取代單步驗證。
+2. **實作「視訊／音訊解耦」一致性採樣器**（`run_magi2_local_mvp.py`）：將 `--sampler cm_decoupled`（視訊 `CM-ReNoise` ＋ 音訊確定性 `Euler`/`UniPC`）接進 CLI，釋放 `8` 步（`272p ~35 s` / `540p ~3.3 分`）且不讓 AudioVAE 靜音。
+3. **64 GB Mac 的 40 層 DiT 串流載入**（`magi2_mlx/stfile.py` -> `model.py`）：把已驗證於 62 層文字編碼器的 `StreamedLayerSource`／`MixedLayerSource` 接進 40 層 DiT 主迴圈。
+4. **乾淨潛空間 `1080p` Refiner 管線與加速**（`magi2_refiner_mlx/pipeline.py`）：補上 `--input-latent` ＋ 25 fps FP32 解碼封裝，並探索 NVFP4/INT8 量化或 Window-Local GQA 算子融合。
+5. **M1–M4 Max／Ultra 實測與專用 Metal 稀疏注意力核心**：補齊非 NAX 世代機型實測，並將 Selected-KV 區塊稀疏融合為專屬 Metal kernel。
+
+---
+
+## 七、十一個關鍵工程踩坑與技術轉折
 
 1. **從 NO-GO 到 18.7× 暴衝的「參數傳法陷阱」（同機算子修正）**：v1 測試傳入 `lhs_indices=tok_ids` 時，MLX 悄悄略過 M5 NAX 融合核心 `affine_gather_qmm_rhs_nax` 退回慢路徑。改為先 gather 活化、傳 `lhs_indices=None, sorted_indices=True` 並搭配 `@mx.compile swiglu7` 後，M5 Max 同機單層 MoE 從 `5,841.51 ms` 掉到 **`312.04 ms`**（屬於同機算子路徑修正，非跨世代晶片 M5 vs. M1–M4 對比），540p 10 秒 40 層全常駐跑出 **`83.92 s`**（反超 A100-40GB SSD 串流 `2.56×`）。
 2. **MLX SDPA 傳入 4D bool mask 不跳 tile 反而變慢**：實測傳入 `[1, 1, S, S]` 或 `[1, 24, S, S]` 稀疏遮罩非但不加速，反而**慢 `1.16×–1.30×`** 且暴增記憶體（`5.442 GiB` 起跳）。改為保留音訊／文字全稠密、只 Gather Top-K 3D 影像區塊的純 MLX **Selected-KV Sparse**，單層實測加速 **`2.71×–8.85×`**。
@@ -86,3 +150,6 @@
 6. **拆解 1080p 低光噪點與閃爍的雙重元兇**：9/9 單元對齊證實 `6.72B` Refiner 權重與數學無誤；低光閃爍來自誤拿 **H.264 壓縮過之 `272p @ 12.5 fps` MP4** 經幀複製與硬放大 `4.3×`，再以 **`bfloat16` `Wan2.2_VAE` 重編碼**（量化誤差約為 FP32 的 `125×`：`3.3e-3` vs. `2.6e-5`）。乾淨預覽潛空間目前可先透過 `run_magi2_local_mvp.py refine`（內建 `trilinear_upsample_latents`）精修；下一步將於 `magi2_refiner_mlx/pipeline.py` 補齊 `--input-latent` ＋ 25fps FP32 解碼封裝，並完成乾淨 `540p -> 1080p` 端到端實測。
 7. **272p 5s 加速版 `16.03 dB` PSNR 與 `+146.8%` 音量差的判讀**：打開 [`assets/compare_272p_5s_fmid.png`](../assets/compare_272p_5s_fmid.png) 可見加速版（4.20 分鐘）紅狐與松樹細節銳利無模糊，低 pixel PSNR 純粹來自不同取樣路徑造成狐狸站姿與樹位微幅平移；音訊 raw RMS 從 `-55.50 dB`（極安靜雪地底噪 `0.001679`）變為 `-47.65 dB`（`0.004143`、`peak = 0.01745`、波形餘弦相似度 `0.8883`），只因基準分母接近靜音才顯成高百分比。這也確認 `TaylorSeer + CFG-Cache` 屬近似快速採樣路徑，需要嚴格 Seed 復現時請關閉 `--taylor-mode` 與 `--enable-cfg-cache`（或改用 `--preset dense`／純 `self_block`）。
 8. **靠換新主題測試活逮 `OptiQ-4bit` 隱性 RMSNorm 重複 `+1.0` Bug**：首度以自家花市人像 JSON 提示詞進行實戰編碼時，因 `mlx-community/Qwen3.5-27B-OptiQ-4bit` 在轉檔時已預加 `+1.0`（不同於 HuggingFace 零中心權重），重複再加一次 `+1.0` 導致 62 層殘差振幅暴衝 `2.57×`（`RMS 10.85 vs 4.23`）。在 `text_encoder.py` 補上 `source_norms_pre_added` 自動偵測並於 `test_io_and_text.py` 加入回歸測試後，盲測對齊上游 PyTorch BF16 達 **`cos = 0.9903 / 0.9830`**（`RMS ratio = 0.9954 / 0.9883`），隨即一次跑出乾淨的 `540p` 花市人像英語開口示範片。
+9. **消滅 `+13 GiB` LoRA 合併記憶體尖峰與補齊真 1-NFE 無 CFG 推理（`v0.3.0`）**：40 層全模型掛載 LoRA 時若採 `retain_base_snapshot=True`，會複製全部 `344` 個 GroupedLinear BF16 基準快照（`~13 GiB`）且延遲至迴圈結束才一次 `mx.eval`，直接觸發 macOS 記憶體看門狗（`avail 20.6 -> 12.83 GiB`）。在 `run_magi2_local_mvp.py` 改用 `retain_base_snapshot=False` 逐張量原地串流合併並週期性 `mx.clear_cache()` 後，達成 **`0.0` 位元等價**且**零額外記憶體開銷**（`69.01–70.37 GiB`、`0.0 MB` swap）；同時在 `magi2_mlx/solver.py` 補齊 `"unguided"` 模式，使 `CFG=1.0` 真正只跑 **1 NFE/步**。
+10. **活逮 `G2 v1` 過飽和元兇：DMD2 塌縮分母（`magi2_distill/objectives.py`）**：16 組本機隔離實驗證明 `NativeOnly`（`scale=0.0, native=1.0`）完全乾淨（`clip = 3.31%`），反倒是完全同長的 `2.0 s` `scale=1.0` 過飽和與爆音更嚴重（`clip = 17.09%`、`lat_a = +74.79%`、`wav = +490.99%`）。問題根源是 DMD2 梯度除以 `norm_v = mean(|x0_gen - x0_real|)` 在學生收斂時分母塌縮造成梯度過度放大，再疊加未做 rescale 的 `audio_cfg = 7.0` 與 0-token `empty_ctx`；而單步 `sigma=0.5` 驗證（`0.5072`）完全沒測出這個多步失真。
+11. **AudioVAE 隨機重加噪敏感性與「局部放大驗收」紀律**：8 步 `CM-ReNoise`（`35.82 s`、`11.8×`）能消掉 `f030` 視訊過飽和（`clip = 4.91%`），但隨機重加噪會破壞 AudioVAE 相位使音訊跌成 `-97.54%` 靜音；改採「視訊 `CM-ReNoise 8s` ＋ 音訊確定性 `Euler 8s`」即可將音訊救回 `-28.51%`。最後，從「只看縮圖」改為「`2.2×–2.5×` 重點區域追蹤放大＋實聽頻譜」立刻抓出縮圖掩蓋的額頭斑點、項鍊消失與定格嘴型，確認這應成為一切影片模型驗收的鐵律。

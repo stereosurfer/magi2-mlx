@@ -1,6 +1,6 @@
 **Language:** [English](BENCHMARKS.md) | [繁體中文](BENCHMARKS.zh-TW.md) | [Back to README](../README.md)
 
-# MAGI-2 MLX Benchmarks & Engineering Findings (Wave 1 → Wave 3)
+# MAGI-2 MLX Benchmarks & Engineering Findings (Wave 1 → v0.3.0 Final)
 
 - **Test Hardware**: Apple M5 Max (`applegpu_g17s`, 128 GB unified memory, hardware NAX, `max_recommended_working_set_size = 115,448,725,504 bytes` = `107.52 GiB`, `iogpu.wired_limit_mb = 0`). *(All measurements below are from M5 Max; M1–M4 Max/Ultra lack hardware NAX, fall back to standard Metal shaders, and have not been benchmarked.)*
 - **Runtime**: Python `3.14.10`, `mlx 0.32.5` (`mlx-metal 0.32.5`), pure-MLX inference with zero PyTorch runtime dependency
@@ -72,11 +72,75 @@ Pipeline stack: **Kernel-Turbo (`ema` router bias, `12 GiB` cache cap, no redund
 | --- | --- | --- |
 | **`Qwen3.5-27B-OptiQ-4bit` Streaming Text Encoder** | `16.70 GB` converted to 62 × 16 KiB-aligned shards (`207` 8-bit overrides + 8-bit embed, `source_norms_pre_added=True`) | Convert **`7.474 s`**; blind parity vs. PyTorch BF16 golden embeds: **`fox_cond cos = 0.982954`** (`rms ratio = 0.9883`), **`neg_uncond cos = 0.990323`** (`rms ratio = 0.9954`); encode `[11, 5120] bfloat16` **`1.969 s`** (`init 0.224 s` + `encode 1.744 s`), peak **`0.7719 GiB`** |
 | **Pure-MLX `Wan2.2` I2V Encoder** | `Wan2.2_VAE.pth` (`2.82 GB`, `86/196` encoder keys `strict=True`) | FP32 `T=1 rel_l2 = 2.60e-5` (`T=5: 2.73e-5`); `[256×448]` load + encode **`0.251 s`** (`2.6721 GiB` peak) |
-| **`1080p@25fps` Refiner (`6.72B`, 30-layer Window-Local GQA)** | `weights/ckpt/refiner` (`13.48 GB`, 3 shards, `280/280` tensors `strict=True`) | Unit parity `9/9 PASS` (`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`); full `1920×1088@25fps` 5-step MP4 pipeline **`2,427.476 s`** (`Stage 1: 57.865 s`, `Stage 2: 2,242.931 s`, `Stage 3: 126.599 s`), peak locked at **`46.492 GiB`** (`0` swap). *(Note: first run re-encoded compressed `272p` MP4 in `bf16`, causing low-light flicker; clean `540p` latent passthrough planned next.)* |
+| **`1080p@25fps` Refiner (`6.72B`, 30-layer Window-Local GQA)** | `weights/ckpt/refiner` (`13.48 GB`, 3 shards, `280/280` tensors `strict=True`) | Unit parity `9/9 PASS` (`minidit bf16 rel_l2 = 0.0077`, `trilinear = 5.6e-8`); full `1920×1088@25fps` 5-step MP4 pipeline **`2,427.476 s`** (`Stage 1: 57.865 s`, `Stage 2: 2,242.931 s`, `Stage 3: 126.599 s`), peak locked at **`46.492 GiB`** (`0` swap). *(Note: first run re-encoded compressed `272p` MP4 in `bf16`, causing low-light flicker; wiring `--input-latent` + 25 fps FP32 decode directly into `pipeline.py` is left as an Open Problem for contributors.)* |
 
 ---
 
-## 5. Eight Key Engineering Findings
+## 5. Cloud Distillation (`G1/G2` on A100-80GB) & 16-Case Local M5 Max `G3` Isolation
+
+### 5.1 Cloud `G1/G2 v1` Telemetry (`Colab A100-SXM4-80GB`, `magi2_distill/`)
+- **Dataset & Offline Caching**: 100 public CC-BY/CC0 clips (`65` distinct sources, `max <= 2` per source, 80% live-action / 20% animation, 272p `2.0 s` clips + manual per-clip captions), cached offline via 62-layer streaming text encoder (`anchor_max_abs_diff = 0.0`).
+- **Ampere SM 80 NVFP4 Fix**: Added pure-Triton `uint8` E4M3FN bit-decode (`0 diff` bit-exact) plus `TORCH_COMPILE_DISABLE=1` guard for Python 3.13, enabling single-GPU training on A100-80GB without H100 FP8 hardware (`G1a = 40.55 GiB`, `G1c = 37.54 GiB` PASS).
+- **Fused Single-Forward `rCM + DMD2` (`dmd_every=2`, `rank=16`, `alpha=16`, `344` LoRA + `838` native targets)**: Reduced step latency from `288.8 s` to **`151.21 s/step`** (`max_peak_vram = 37.99 GiB`). Completed **`350/400` steps** before clean stagnation early-stop (`195.81 CU` in G2; `227.43 CU` full campaign):
+  - Best single-step validation (`sigma=0.5`): **step 150 `val_loss = 0.5072`** (`val_audio_rms_rel_diff = -3.64%`), **step 350 `val_loss = 0.5152`** (`+4.39%`, `gate_pass = True`).
+  - **Key lesson**: Passing single-step `sigma=0.5` validation did **not** guarantee multi-step rollout quality—exposed immediately on local M5 Max G3 testing below.
+
+### 5.2 Local M5 Max `G3` 16-Case Root-Cause Isolation (`272p 5s/2s` & `540p 5s`, True 1-NFE Unguided)
+All local runs used our `v0.3.0` engine fixes (`magi2_mlx/solver.py` true 1-NFE unguided mode + `magi2_accel_ext/lora_mlx.py` `retain_base_snapshot=False` zero-RAM-overhead in-place merge, `0.0 MB` swap):
+
+| Case & Geometry | Sampler / Steps (NFEs) | Adapter Settings | Denoise Time (Speedup) | Peak MLX Mem | `video_clip_pct` | `lat_a_rms` vs. 40s | Decoded WAV vs. 40s | Visual / Diagnostic Takeaway |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **`dense_off` Baseline (`272p 5s`)** | UniPC-2 / 40s (80 NFE) | None (CFG 5/7) | `422.49 s` (`1.00×`) | `69.02 GiB` | — | `0.00%` | `0.00%` (`-55.5 dB`) | Clean reference baseline |
+| **`base_unguided_16s` (`272p 5s`)** | UniPC-2 / 16s (16 NFE) | None (CFG 1/1) | `75.63 s` (`5.59×`) | `69.01 GiB` | `2.98%` | `-10.66%` | `-29.09%` | Clean, slightly muted without CFG |
+| **`step150_unguided_16s` (`272p 5s`)** | UniPC-2 / 16s (16 NFE) | `s150`, `scale=1.0`, `nat=1.0` | `72.04 s` (`5.86×`) | `69.01 GiB` | **`11.97%`** | **`+64.71%`** | `-79.28%` | Heavily over-saturated; already baked in by step 150 |
+| **`step350_unguided_16s` (`272p 5s`)** | UniPC-2 / 16s (16 NFE) | `s350`, `scale=1.0`, `nat=1.0` | `86.77 s` (`4.87×`) | `69.01 GiB` | **`13.28%`** | **`+63.25%`** | `-72.11%` | Deep-fried contrast & audio latent overshoot |
+| **`step350_unguided_12s` (`272p 5s`)** | UniPC-2 / 12s (12 NFE) | `s350`, `scale=1.0`, `nat=1.0` | `64.28 s` (`6.57×`) | `69.01 GiB` | **`13.20%`** | **`+58.80%`** | `-77.89%` | Same over-saturation at 12 steps |
+| **`iso_nativeonly_5s` (`272p 5s`)** | UniPC-2 / 16s (16 NFE) | `s350`, `scale=0.0`, `nat=1.0` | `74.9 s` (`5.64×`) | `69.01 GiB` | **`3.31%`** | `-8.55%` | `-19.46%` | **Clean & natural** — proves MLX loader & 838 native keys (`cos=0.9999–1.0000`) are 100% bug-free |
+| **`iso_sc020_5s` (`272p 5s`)** | UniPC-2 / 16s (16 NFE) | `s350`, `scale=0.20`, `nat=0.20` | `80.4 s` (`5.25×`) | `69.01 GiB` | **`4.29%`** | **`+2.79%`** | `-44.83%` | Sweet spot for `G2 v1` adapter on 272p snow fox |
+| **`iso_s350_unipc16_2s` (`272p 2s`, in-dist.)** | UniPC-2 / 16s (16 NFE) | `s350`, `scale=1.0`, `nat=1.0` | `34.3 s` | `69.01 GiB` | **`17.09%`** | **`+74.79%`** | **`+490.99%`** | **Smoking gun**: even MORE deep-fried at exact `2.0 s` training length -> training objective bug, not duration extrapolation |
+| **`cm_8s_sh5` (`272p 5s`)** | CM-ReNoise / 8s (8 NFE) | `s350`, `scale=1.0`, `nat=1.0` | **`35.82 s` (`11.8×`)** | `69.01 GiB` | `4.91%` | `-6.82%` | **`-97.54%`** (`-87.7 dB`) | Clean video at `f030`, cyan drift by `f060`; stochastic re-noising collapses AudioVAE to silence |
+| **`iso_s350_cm8_eulaud_2s` (`272p 2s`)** | Video CM8 + Audio Euler8 (8 NFE) | `s350`, `scale=1.0`, `nat=1.0` | **`16.8 s`** | `69.01 GiB` | **`4.89%`** | `+57.87%` | **`-28.51%`** | **Decoupling breakthrough**: crisp video + rescued audio |
+| **`portrait_540p_5s_sc020_16s` (`540p 5s`)** | UniPC-2 + `sb_balanced` (`warmup=4`) / 16s (16 NFE) | `s350`, `scale=0.20`, `nat=0.20` | **`406.9 s` (`6.78 min`, `3.08×` vs. 40s)** + `9.20 s` decode | **`70.37 GiB`** | `2.13%` | — | **`-3.45%`** (`raw -30.22 dB`) | Thumbnails looked clean, but `2.2×` zoomed ROI revealed forehead speckles, vanished pendant & soft textures (see Section 6) |
+
+<p align="center">
+  <img src="../assets/g3_distill_isolation_f24.jpg" width="840" alt="5-panel G3 distillation root-cause isolation on 272p snow fox" />
+</p>
+
+---
+
+## 6. Same-Prompt `540p` Zoomed-ROI Showdown vs. MiniMax H3 & Why We Stop at `v0.3.0`
+
+Evaluating `portrait_540p_5s_sc020_16s.mp4` (`6.78 min`) solely from downscaled full-frame thumbnails initially looked encouraging. Switching to a strict **2.2×–2.5× focal-ROI tracking inspection** (consecutive speaking frames around face/eyes/mouth, 4-frame hand-touching-sunflower motion, knit/jewelry/floral micro-textures, plus listening & FFT spectral analysis) against **MiniMax H3 (`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4)** running the exact same sunlit flower-market spoken-dialogue prompt (`"Look at these colors, the whole market smells like summer!"`) on the same M5 Max 128 GB reversed the production decision:
+
+| Metric (Same M5 Max 128 GB, `896×512` 5s Flower-Market Portrait + English Speech) | **MiniMax H3 (`pi-H3 1.5 4-step DWD`)** | **MAGI-2 MLX 40-step (`sb_balanced + accel_balanced`)** | **MAGI-2 MLX 16-step Distilled (`G2 v1`, `scale=0.20`)** |
+| --- | --- | --- | --- |
+| **Wall-Clock Generation** | **`62.05 s` (`1.03 min`)** | `1,254.40 s` (`20.91 min`) + `8.73 s` decode | `406.9 s` (`6.78 min`) + `9.20 s` decode |
+| **Peak GPU / Unified Memory** | **`~8.6 GiB`** (INT8 Attn Cache, `9.8 GiB` peak stage) | `70.37 GiB` (`0.0 MB` swap) | `70.37 GiB` (`0.0 MB` swap, zero LoRA RAM overhead) |
+| **Native Frame Rate & Audio** | **`24 fps` (`124 f`, `5.17 s`)** / `32 kHz` stereo | `12.5 fps` (`61 f`, `5.0 s`) / `44.1 kHz` stereo | `12.5 fps` (`61 f`, `5.0 s`) / `44.1 kHz` stereo |
+| **Audio RMS & `8–16 kHz` Spectral Air** | **`-17.87 dB`**, expressive laugh-inhale + natural delivery (`8–16 kHz`: `0.22%`) | `-31.0 dB` (`raw -29.92 dB`), **highest `8–16 kHz` air (`0.63%`)**, flatter intonation | `-31.0 dB` (`raw -30.22 dB`), intelligible, but **`8–16 kHz` collapses `6×` to `0.10%`** (duller than 32 kHz H3) |
+| **2.2× Consecutive-Frame Face & Lip-Sync** | **Winner**: matte real-camera skin, vivid `"oo"`/`"ah"` vowel shapes, natural blinking & gaze | Ultra-sharp hair/eyelashes, but glossier AI-like skin and mouth nearly frozen over 4 peak-speech frames | **Zoomed flaws exposed**: persistent brown forehead speckles across 6 frames, soft/smudged lips & teeth |
+| **2.3× 4-Frame Hand & Sunflower Motion** | **Winner**: dynamic enter -> touch petals -> exit arc with realistic 24 fps motion blur | Razor-sharp still-frame hand & petals, but hand freezes statically once touching | Frozen waxy fingers; pink peonies melt into dark-outlined purple blobs |
+| **2.2× Knit, Necklace & Background** | Natural yellow knit, turquoise pendant, flowers & soft bokeh (minor 4-step softness) | **Winner (still-frame micro-sharpness)**: DSLR-like knit weave, pendant, sunflower seeds & tulips | Mushy knit, **turquoise necklace disappears**, background stalls melt into painterly blobs |
+
+| Consecutive 4-Frame Lip-Sync & Face Zoom (`showdown_roi_lipsync_consec.jpg`) | 4-Frame Hand & Sunflower Contact Zoom (`showdown_roi_hand_bouquet.jpg`) |
+| :---: | :---: |
+| <img src="../assets/showdown_roi_lipsync_consec.jpg" width="440" alt="2.2x zoomed consecutive 4-frame face and lip-sync comparison" /> | <img src="../assets/showdown_roi_hand_bouquet.jpg" width="440" alt="2.3x zoomed 4-frame hand touching sunflower comparison" /> |
+
+<p align="center">
+  <img src="../assets/showdown_roi_textures.jpg" width="660" alt="2.2x zoomed hair, knit sweater, necklace, bouquet, and background tulip comparison" />
+</p>
+
+### Decision Rationale & Five Open Problems for Community Contributors
+Because MAGI-2 Preview carries a **`66.9 GiB` NVFP4 114B MoE weight footprint**, Apple Silicon unified-memory bandwidth caps even an ideal future `G2 v2` 8–12 step distillation at roughly `3.5–5 min` / `70 GiB` / `12.5 fps`, which cannot displace lightweight 4-step Metal engines (`~1 min`, `~8.6 GiB`, `24 fps`) for daily production, while its `6.72B` Refiner (`~40 min`) is locked to Wan2.2 48-channel latents with no cross-engine reuse. We therefore conclude active development at **`v0.3.0`** and openly hand off five concrete problems to the community:
+1. **`G2 v2` Distillation Objective Fix** (`magi2_distill/objectives.py`, `train_distill.py`): clamp/remove collapsing `norm_v`/`norm_a` in `hybrid_student_loss` & `dmd2_generator_loss`, replace 0-token `empty_ctx` with `DEFAULT_NEGATIVE_PROMPT`, enable `audio_cfg_rescale >= 0.5`, mix `2s–5s` clips, and gate on real 8–16 step zoomed-ROI rollouts.
+2. **Decoupled Video/Audio Consistency Sampler** (`run_magi2_local_mvp.py`): wire `--sampler cm_decoupled` (stochastic `CM-ReNoise` for video + deterministic `Euler`/`UniPC` for audio) to unlock `8`-step generation (`~35 s` @ 272p / `~3.3 min` @ 540p) without collapsing AudioVAE.
+3. **64 GB Mac DiT Streaming** (`magi2_mlx/stfile.py` -> `model.py`): wire existing `StreamedLayerSource` / `MixedLayerSource` into the 40-layer DiT loop.
+4. **Clean-Latent `1080p` Refiner Pipeline & Speedup** (`magi2_refiner_mlx/pipeline.py`): add `--input-latent` + 25 fps FP32 decode/mux and explore NVFP4/INT8 quantization or Window-Local GQA fusion.
+5. **M1–M4 Max/Ultra Benchmarks & Custom Metal Sparse SDPA**: characterize non-NAX hardware and fuse Selected-KV block-sparse attention into a dedicated Metal kernel.
+
+---
+
+## 7. Eleven Key Engineering Findings
 
 1. **The `lhs_indices` Trap (`18.7×` Same-Chip NAX Fix)**: Passing `lhs_indices=tok_ids` to `mx.gather_qmm` silently bypasses MLX's fused M5 NAX kernel (`affine_gather_qmm_rhs_nax`). Pre-gathering activations (`lhs_indices=None, sorted_indices=True`) plus `@mx.compile swiglu7` drops single-layer 540p MoE on M5 Max from `5,841.51 ms` to **`312.04 ms`** (a same-machine kernel-path fix, not a cross-chip M5 vs. M1–M4 comparison), enabling full 40-layer 540p forward (`83.92 s`) to beat A100-40GB SSD streaming (`429.85 s/CFG step`) by **`2.56×`**.
 2. **4D Boolean Masks Do Not Skip Tiles in MLX SDPA**: Passing `[1, 1, S, S]` or `[1, 24, S, S]` sparse boolean masks to `mx.fast.scaled_dot_product_attention` runs **`1.16×–1.30×` slower** than dense SDPA and blows up mask memory (`5.442 GiB` at `S=15,000`). Gathering dense audio/text tokens (`N_always`) plus per-head Top-K 3D video blocks (`Selected-KV`) yields **`2.71×–8.85×`** real speedup.
@@ -86,3 +150,6 @@ Pipeline stack: **Kernel-Turbo (`ema` router bias, `12 GiB` cache cap, no redund
 6. **Root Cause of First-Run 1080p Low-Light Flicker**: Inspection proved the `6.72B` Refiner weights and math were exact (`9/9` parity PASS); the flicker came from feeding a **H.264-compressed `272p @ 12.5 fps` MP4** upscaled `4.3×` with duplicated frames and `bfloat16` `Wan2.2_VAE` re-encoding (`~125×` larger quantization error than FP32: `3.3e-3` vs. `2.6e-5`). Clean preview latents can already be refined via `run_magi2_local_mvp.py refine` (which calls `trilinear_upsample_latents`); wiring `--input-latent` + 25fps FP32 decode/mux directly into `magi2_refiner_mlx/pipeline.py` and verifying clean `540p -> 1080p` end-to-end is next.
 7. **Interpreting `16.03 dB` Pixel PSNR & `+146.8%` Audio RMS Delta in `272p 5s`**: Inspecting `assets/compare_272p_5s_fmid.png` confirms the accelerated 4.2-minute output is sharp with zero blur; the `16.03 dB` pixel-space PSNR comes from subtle trajectory/pose shift (fox stance and pine placement). Likewise, audio raw RMS moved from `-55.50 dB` (near-silent wind floor, `0.001679`) to `-47.65 dB` (`0.004143`, `peak = 0.01745`, waveform `cos = 0.8883`), appearing as a large relative percentage solely because the baseline denominator is close to silence. This confirms `TaylorSeer + CFG-Cache` is an approximate fast sampling path: disable `--taylor-mode` and `--enable-cfg-cache` (or use `--preset dense` / pure `self_block`) when strict seed reproduction is required.
 8. **Auto-Detecting Pre-Added `+1.0` RMSNorm Weights in `mlx-community/Qwen3.5-27B-OptiQ-4bit`**: During our first live `OptiQ-4bit` 540p portrait run, adding `+1.0` to RMSNorm weights a second time (when `mlx-community` already pre-added `+1.0` during conversion, unlike zero-centered HF checkpoints) inflated 62-layer residual RMS by `2.57×` (`10.85` vs. `4.23`). Adding automatic `source_norms_pre_added` detection in `text_encoder.py` + regression coverage in `test_io_and_text.py` restored blind PyTorch BF16 parity to **`cos = 0.9903 / 0.9830`** (`RMS ratio = 0.9954 / 0.9883`) and directly produced the clean `540p` flower-market portrait speech demo.
+9. **Eliminating `+13 GiB` LoRA Merge RAM Spikes & Enabling True 1-NFE Unguided Inference (`v0.3.0`)**: Loading a 40-layer adapter with `retain_base_snapshot=True` kept BF16 backups of all `344` GroupedLinear matrices (`~13 GiB`) and deferred `mx.eval` across all deltas simultaneously, tripping the macOS memory watchdog (`avail 20.6 -> 12.83 GiB`). Switching `run_magi2_local_mvp.py` to `retain_base_snapshot=False` (tensor-by-tensor in-place streaming merge with periodic `mx.clear_cache()`) achieved **`0.0` bit-exact parity** with **zero extra RAM** (`69.01–70.37 GiB`, `0.0 MB` swap). Pairing this with an explicit `"unguided"` step mode in `magi2_mlx/solver.py` cut CFG=1.0 inference from 2 NFEs/step to true **1 NFE/step**.
+10. **DMD2 Collapsing-Denominator Over-Saturation Root Cause (`magi2_distill/objectives.py`)**: Our 16-case G3 isolation proved `NativeOnly` (`scale=0.0, native=1.0`) is clean (`clip = 3.31%`) while in-distribution `2.0 s` `scale=1.0` is even more deep-fried (`clip = 17.09%`, `lat_a = +74.79%`, `wav = +490.99%`). Dividing DMD2 gradients by `norm_v = mean(|x0_gen - x0_real|)` causes denominator collapse as the student approaches the teacher, compounded by unrescaled `audio_cfg = 7.0` and zero-token `empty_ctx`. Single-step `sigma=0.5` validation loss (`0.5072`) completely missed this multi-step instability.
+11. **AudioVAE Stochastic Re-Noising Sensitivity & Zoomed-ROI QA Discipline**: Full `CM-ReNoise` 8-step sampling (`35.82 s`, `11.8×` faster) cleared video over-saturation on `f030` (`clip = 4.91%`) but destroyed AudioVAE phase coherence (`-97.54%` silence); decoupling video `CM-ReNoise 8s` + audio deterministic `Euler 8s` rescued WAV RMS back to `-28.51%`. Finally, comparing downscaled thumbnails against `2.2×–2.5×` zoomed focal-ROI plates exposed forehead speckles, vanished jewelry, and frozen lip-sync/hands that thumbnails hid—establishing zoomed ROI + WAV listening/FFT as a non-negotiable QA standard for video models.

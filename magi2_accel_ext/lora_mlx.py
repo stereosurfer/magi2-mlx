@@ -7,6 +7,7 @@ synthetic blocks) without modifying ``magi2_mlx/model.py``, plus exact snapshot-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import gc
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -427,12 +428,18 @@ class AppliedAdapterHandle:
         native_entries: list[_MergedNativeEntry],
         alpha_scale: float,
         native_blend: float = 1.0,
+        retain_base_snapshot: bool = True,
+        lora_target_count: int | None = None,
+        native_target_count: int | None = None,
     ) -> None:
         self.adapter_data = adapter_data
         self._lora_entries = lora_entries
         self._native_entries = native_entries
         self.alpha_scale = float(alpha_scale)
         self.native_blend = float(native_blend)
+        self.retain_base_snapshot = bool(retain_base_snapshot)
+        self._lora_target_count = len(lora_entries) if lora_target_count is None else int(lora_target_count)
+        self._native_target_count = len(native_entries) if native_target_count is None else int(native_target_count)
         self.is_merged = True
 
     def set_strength(
@@ -442,12 +449,15 @@ class AppliedAdapterHandle:
         native_blend: float | None = None,
     ) -> None:
         """Re-apply LoRA deltas at ``alpha_scale`` from saved base snapshots without drift."""
+        if not self.retain_base_snapshot:
+            raise RuntimeError(
+                "Cannot call set_strength() when retain_base_snapshot=False (in-place low-RAM merge)."
+            )
         self.alpha_scale = float(alpha_scale)
         if native_blend is not None:
             self.native_blend = float(native_blend)
 
-        to_eval: list[mx.array] = []
-        for entry in self._lora_entries:
+        for idx, entry in enumerate(self._lora_entries):
             eff_scale = self.alpha_scale * entry.base_scale
             if eff_scale == 0.0:
                 merged = entry.orig_weight
@@ -456,9 +466,12 @@ class AppliedAdapterHandle:
                     entry.orig_weight, entry.lora_a, entry.lora_b, eff_scale
                 )
             entry.binding.setter(merged)
-            to_eval.append(entry.binding.getter())
+            mx.eval(entry.binding.getter())
+            del merged
+            if (idx + 1) % 16 == 0:
+                mx.clear_cache()
 
-        for entry in self._native_entries:
+        for idx, entry in enumerate(self._native_entries):
             b = self.native_blend
             if b <= 0.0:
                 val = entry.orig_value
@@ -470,25 +483,31 @@ class AppliedAdapterHandle:
                     entry.orig_value.dtype
                 )
             entry.binding.setter(val)
-            to_eval.append(entry.binding.getter())
+            mx.eval(entry.binding.getter())
+            del val
+            if (idx + 1) % 64 == 0:
+                mx.clear_cache()
 
-        if to_eval:
-            mx.eval(*to_eval)
+        mx.clear_cache()
         self.is_merged = True
 
     def unmerge(self) -> None:
         """Restore every modified parameter to its exact saved base snapshot (``max_abs == 0.0``)."""
         if not self.is_merged:
             return
-        to_eval: list[mx.array] = []
-        for entry in self._lora_entries:
+        if not self.retain_base_snapshot:
+            raise RuntimeError(
+                "Cannot call unmerge() when retain_base_snapshot=False (in-place low-RAM merge)."
+            )
+        for idx, entry in enumerate(self._lora_entries):
             entry.binding.setter(entry.orig_weight)
-            to_eval.append(entry.binding.getter())
+            mx.eval(entry.binding.getter())
+            if (idx + 1) % 32 == 0:
+                mx.clear_cache()
         for entry in self._native_entries:
             entry.binding.setter(entry.orig_value)
-            to_eval.append(entry.binding.getter())
-        if to_eval:
-            mx.eval(*to_eval)
+            mx.eval(entry.binding.getter())
+        mx.clear_cache()
         self.is_merged = False
 
     def merge(
@@ -509,8 +528,9 @@ class AppliedAdapterHandle:
             "alpha": self.adapter_data.alpha,
             "alpha_scale": self.alpha_scale,
             "native_blend": self.native_blend,
-            "lora_targets": len(self._lora_entries),
-            "native_targets": len(self._native_entries),
+            "lora_targets": self._lora_target_count,
+            "native_targets": self._native_target_count,
+            "retain_base_snapshot": self.retain_base_snapshot,
             "is_merged": self.is_merged,
         }
 
@@ -522,6 +542,7 @@ def apply_adapter(
     alpha_scale: float = 1.0,
     native_blend: float = 1.0,
     strict: bool = True,
+    retain_base_snapshot: bool = True,
 ) -> AppliedAdapterHandle:
     """Load canonical ``magi2-adapter-v1`` safetensors and statically merge into ``model``.
 
@@ -537,9 +558,98 @@ def apply_adapter(
         Blend factor for native parameter overrides (``1.0`` replaces, ``0.0`` keeps base).
     strict:
         If ``True``, raise if any adapter key cannot be resolved onto ``model``.
+    retain_base_snapshot:
+        If ``True`` (default), keep base-weight snapshots so ``unmerge()`` and
+        ``set_strength()`` remain available. Set ``False`` for full 40-layer
+        inference to merge in-place tensor-by-tensor with near-zero extra RAM
+        (avoids retaining ~13 GiB of duplicate BF16 base weights).
     """
     data = load_adapter_safetensors(safetensors_path)
     base_scale = float(data.alpha) / float(max(1, data.rank))
+
+    if not retain_base_snapshot:
+        eff_scale = float(alpha_scale) * base_scale
+        lora_count = 0
+        for idx, (mod_path, (lora_a, lora_b)) in enumerate(data.lora_pairs.items()):
+            try:
+                binding = resolve_target(model, mod_path)
+            except (KeyError, AttributeError, IndexError, ValueError):
+                if strict:
+                    raise
+                continue
+            orig = binding.getter()
+            expected_elems = int(lora_b.shape[0]) * int(lora_b.shape[1]) * int(lora_a.shape[2])
+            actual_elems = 1
+            for d in orig.shape:
+                actual_elems *= int(d)
+            if expected_elems != actual_elems:
+                raise ValueError(
+                    f"LoRA shape mismatch for '{mod_path}': A={lora_a.shape}, B={lora_b.shape} "
+                    f"({expected_elems} elems) vs target {orig.shape} ({actual_elems} elems)"
+                )
+            if eff_scale != 0.0:
+                merged = _compute_lora_merged_weight(
+                    orig, lora_a.astype(mx.float32), lora_b.astype(mx.float32), eff_scale
+                )
+                binding.setter(merged)
+                mx.eval(binding.getter())
+                del merged
+            del orig
+            lora_count += 1
+            if (idx + 1) % 16 == 0:
+                mx.clear_cache()
+
+        b = float(native_blend)
+        native_count = 0
+        for idx, (param_path, val) in enumerate(data.native_params.items()):
+            try:
+                binding = resolve_target(model, param_path)
+            except (KeyError, AttributeError, IndexError, ValueError):
+                if strict:
+                    raise
+                continue
+            orig = binding.getter()
+            if val.size != orig.size:
+                raise ValueError(
+                    f"Native parameter size mismatch for '{param_path}': "
+                    f"adapter={val.shape} vs target={orig.shape}"
+                )
+            if b > 0.0:
+                if b >= 1.0:
+                    new_val = val.reshape(orig.shape).astype(orig.dtype)
+                else:
+                    tgt = val.reshape(orig.shape).astype(mx.float32)
+                    new_val = ((1.0 - b) * orig.astype(mx.float32) + b * tgt).astype(orig.dtype)
+                binding.setter(new_val)
+                mx.eval(binding.getter())
+                del new_val
+            del orig
+            native_count += 1
+            if (idx + 1) % 64 == 0:
+                mx.clear_cache()
+
+        # Drop raw loaded adapter tensors from memory immediately after in-place merge
+        slim_data = LoRAAdapterData(
+            path=data.path,
+            metadata=data.metadata,
+            rank=data.rank,
+            alpha=data.alpha,
+            lora_pairs={},
+            native_params={},
+        )
+        del data
+        mx.clear_cache()
+        gc.collect()
+        return AppliedAdapterHandle(
+            adapter_data=slim_data,
+            lora_entries=[],
+            native_entries=[],
+            alpha_scale=alpha_scale,
+            native_blend=native_blend,
+            retain_base_snapshot=False,
+            lora_target_count=lora_count,
+            native_target_count=native_count,
+        )
 
     lora_entries: list[_MergedLoRAEntry] = []
     for mod_path, (lora_a, lora_b) in data.lora_pairs.items():

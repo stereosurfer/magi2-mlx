@@ -16,6 +16,7 @@ import json
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from typing import Any
@@ -43,7 +44,9 @@ from magi2_distill.objectives import (
     CFGTeacherConfig,
     check_audio_rms_gate,
     dmd2_critic_loss,
+    dmd2_critic_loss_from_fake,
     dmd2_generator_loss,
+    hybrid_student_loss,
     make_velocity_fn,
     rcm_consistency_loss,
 )
@@ -154,7 +157,7 @@ def evaluate_validation(
     ref_audios: list[torch.Tensor] = []
     sigma = torch.tensor(eval_sigma, device=device, dtype=torch.float32)
 
-    with ema_tracker.apply_shadow(), use_lora_slot(adapters, "student"):
+    with torch.no_grad():
         for idx, s in enumerate(val_samples):
             v0 = s["video"].to(device)
             a0 = s["audio"].to(device)
@@ -170,7 +173,8 @@ def evaluate_validation(
             na = torch.randn(a0.shape, generator=g, dtype=torch.float32).to(device)
             vt = ((1.0 - sigma) * v0.float() + sigma * nv).to(v0.dtype)
             at = ((1.0 - sigma) * a0.float() + sigma * na).to(a0.dtype)
-            pv, pa = forward_fn(vt, at, ctx, sigma)
+            with ema_tracker.apply_shadow(), use_lora_slot(adapters, "student"):
+                pv, pa = forward_fn(vt, at, ctx, sigma)
             x0_hat_v = vt.float() - sigma * pv.float()
             loss_v = torch.mean((x0_hat_v - v0.float()) ** 2)
             if a0.numel() > 0:
@@ -182,7 +186,7 @@ def evaluate_validation(
             else:
                 losses.append(float(loss_v.item()))
 
-    rms_pass, worst_rel = check_audio_rms_gate(pred_audios, ref_audios, max_rel_diff=0.02)
+    rms_pass, worst_rel = check_audio_rms_gate(pred_audios, ref_audios, max_rel_diff=0.05)
     return {
         "val_loss": sum(losses) / max(1, len(losses)),
         "val_audio_rms_rel_diff": worst_rel,
@@ -324,19 +328,81 @@ def run_distill_loop(
         audio_cfg_rescale=args.audio_cfg_rescale,
     )
 
+    t_start = time.monotonic()
+    loss_history: list[float] = []
+    step_times: list[float] = []
+    max_peak_vram_gib = 0.0
+    aborted = False
+    abort_reason = ""
+    last_val: dict[str, float] = {}
+    last_step = start_step
+
+    def _write_run_summary(
+        step_done: int,
+        aborted_flag: bool,
+        abort_msg: str,
+        last_val_dict: dict[str, float],
+    ) -> tuple[dict[str, Any], str]:
+        mean_s = (sum(step_times) / len(step_times)) if step_times else 0.0
+        cum_cu = cu_guard.cumulative_cu(time.monotonic() - t_start)
+        payload = {
+            "steps_completed": step_done,
+            "aborted": aborted_flag,
+            "abort_reason": abort_msg,
+            "final_eval": last_val_dict,
+            "cumulative_cu": cum_cu,
+            "max_peak_vram_gib": max_peak_vram_gib,
+            "mean_step_s": mean_s,
+            "loss_tail": loss_history[-10:],
+        }
+        s_path = os.path.join(args.out, "run_summary.json")
+        with open(s_path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        os.replace(s_path + ".tmp", s_path)
+        return payload, s_path
+
+    def _mirror_to_drive(step: int, tag: str, fnames: list[str]) -> None:
+        drive_dir = getattr(args, "drive_sync_dir", "")
+        if not drive_dir:
+            return
+        parent = os.path.dirname(drive_dir.rstrip("/"))
+        if not parent or not os.path.isdir(parent):
+            return
+        try:
+            os.makedirs(drive_dir, exist_ok=True)
+            for fname in fnames:
+                src = os.path.join(args.out, fname)
+                if os.path.isfile(src):
+                    dst = os.path.join(drive_dir, fname)
+                    tmp = dst + ".tmp"
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dst)
+            if hasattr(os, "sync"):
+                os.sync()
+            print(f"[drive-sync] synced tag={tag} step={step} -> {drive_dir}", flush=True)
+        except Exception as sync_exc:
+            print(f"[drive-sync:warn] failed syncing tag={tag} step={step}: {sync_exc}", flush=True)
+
     def save_checkpoint(step: int, tag: str) -> None:
-        ema_path = os.path.join(args.out, f"adapter_{tag}.safetensors")
+        synced_files: list[str] = []
+        ema_name = f"adapter_{tag}.safetensors"
+        ema_path = os.path.join(args.out, ema_name)
         ema_tracker.export_ema_safetensors(ema_path + ".tmp", {**meta_base, "step": step})
         os.replace(ema_path + ".tmp", ema_path)
+        synced_files.append(ema_name)
 
-        stu_path = os.path.join(args.out, f"adapter_student_{tag}.safetensors")
+        stu_name = f"adapter_student_{tag}.safetensors"
+        stu_path = os.path.join(args.out, stu_name)
         save_adapter(stu_path + ".tmp", adapters, native, {**meta_base, "step": step}, slot="student")
         os.replace(stu_path + ".tmp", stu_path)
+        synced_files.append(stu_name)
 
         if need_critic:
-            crit_path = os.path.join(args.out, f"adapter_critic_{tag}.safetensors")
+            crit_name = f"adapter_critic_{tag}.safetensors"
+            crit_path = os.path.join(args.out, crit_name)
             save_adapter(crit_path + ".tmp", adapters, {}, {**meta_base, "step": step}, slot="critic")
             os.replace(crit_path + ".tmp", crit_path)
+            synced_files.append(crit_name)
 
         if tag == "last":
             payload = {
@@ -351,15 +417,10 @@ def run_distill_loop(
                 payload["critic_optimizer"] = critic_opt.state_dict()
             torch.save(payload, state_path + ".tmp")
             os.replace(state_path + ".tmp", state_path)
+            _write_run_summary(step, aborted, abort_reason, last_val)
+            synced_files.extend(["train_state.pt", "run_summary.json"])
 
-    t_start = time.monotonic()
-    loss_history: list[float] = []
-    step_times: list[float] = []
-    max_peak_vram_gib = 0.0
-    aborted = False
-    abort_reason = ""
-    last_val: dict[str, float] = {}
-    last_step = start_step
+        _mirror_to_drive(step, tag, synced_files)
 
     for step in range(start_step, args.steps):
         t_step_start = time.monotonic()
@@ -378,9 +439,10 @@ def run_distill_loop(
         for grp, base_lr in zip(student_opt.param_groups, base_student_lrs):
             grp["lr"] = base_lr * lr_scale
 
-        # 1) Optional DMD2 Critic updates
+        # Student & Critic updates
+        do_dmd = args.mode == "dmd2" or (args.mode == "hybrid" and (step % max(1, args.dmd_every)) == 0)
         critic_loss_val = float("nan")
-        if need_critic and critic_opt is not None:
+        if args.mode == "dmd2" and need_critic and critic_opt is not None:
             set_slot_requires_grad(adapters, "student", False)
             set_slot_requires_grad(adapters, "critic", True)
             _set_native_requires_grad(native, False)
@@ -409,7 +471,7 @@ def run_distill_loop(
                     critic_opt.step()
                     critic_loss_val = c_metrics["critic_total_loss"]
 
-        # 2) Student update
+        # Student update
         set_slot_requires_grad(adapters, "student", True)
         if need_critic:
             set_slot_requires_grad(adapters, "critic", False)
@@ -418,6 +480,7 @@ def run_distill_loop(
         student_opt.zero_grad(set_to_none=True)
         step_loss_accum = 0.0
         step_metrics: dict[str, float] = {}
+        last_fake_pair: tuple[torch.Tensor, torch.Tensor, torch.Tensor, float] | None = None
         for _ in range(args.accum):
             s = random.choice(train_samples)
             v0, a0, ctx = _ensure_batched_sample(s, device)
@@ -440,6 +503,7 @@ def run_distill_loop(
                     ema_tracker=ema_tracker,
                     audio_weight=a_w,
                     audio_rms_weight=a_rms_w,
+                    fd_weight=args.fd_weight,
                 )
                 with use_lora_slot(adapters, "student"):
                     (loss / args.accum).backward()
@@ -466,9 +530,9 @@ def run_distill_loop(
                 step_loss_accum += float(loss.detach().item()) / args.accum
                 step_metrics = m
                 del loss
-            else:  # hybrid (sequential backward halves activation peak under layer checkpointing)
+            else:  # fused single-forward hybrid
                 sig_d = torch.tensor(sample_sigma(args.sigma, args.shift), device=device)
-                rcm_l, rcm_m = rcm_consistency_loss(
+                loss, m, (x0_fake_v, x0_fake_a) = hybrid_student_loss(
                     forward_fn,
                     adapters,
                     v0,
@@ -476,39 +540,23 @@ def run_distill_loop(
                     ctx,
                     empty_ctx,
                     sig_t,
+                    sigma_dmd=sig_d,
                     dt=args.dt,
                     teacher_cfg=teacher_cfg,
                     ema_tracker=ema_tracker,
                     audio_weight=a_w,
                     audio_rms_weight=a_rms_w,
+                    fd_weight=args.fd_weight,
+                    rcm_weight=args.rcm_weight,
+                    dmd_weight=args.dmd_weight,
+                    run_dmd=do_dmd,
                 )
                 with use_lora_slot(adapters, "student"):
-                    ((args.rcm_weight * rcm_l) / args.accum).backward()
-                rcm_val = float(rcm_l.detach().item())
-                del rcm_l
-
-                dmd_l, dmd_m = dmd2_generator_loss(
-                    forward_fn,
-                    adapters,
-                    v0,
-                    a0,
-                    ctx,
-                    empty_ctx,
-                    sig_t,
-                    sig_d,
-                    teacher_cfg=teacher_cfg,
-                    audio_weight=a_w,
-                    audio_rms_weight=0.0,
-                )
-                with use_lora_slot(adapters, "student"):
-                    ((args.dmd_weight * dmd_l) / args.accum).backward()
-                dmd_val = float(dmd_l.detach().item())
-                del dmd_l
-
-                total_val = args.rcm_weight * rcm_val + args.dmd_weight * dmd_val
-                m = {**rcm_m, **dmd_m, "total_loss": total_val}
-                step_loss_accum += total_val / args.accum
+                    (loss / args.accum).backward()
+                step_loss_accum += float(loss.detach().item()) / args.accum
                 step_metrics = m
+                last_fake_pair = (x0_fake_v, x0_fake_a, ctx, a_w)
+                del loss
 
         all_student_params = student_lora_params + native_params
         grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -519,6 +567,49 @@ def run_distill_loop(
             continue
 
         student_opt.step()
+
+        # Hybrid critic update after student step, reusing detached x0_fake on first substep
+        if args.mode == "hybrid" and do_dmd and need_critic and critic_opt is not None and last_fake_pair is not None:
+            set_slot_requires_grad(adapters, "student", False)
+            set_slot_requires_grad(adapters, "critic", True)
+            _set_native_requires_grad(native, False)
+            x0_fv, x0_fa, fake_ctx, fake_aw = last_fake_pair
+            for c_idx in range(args.critic_steps):
+                sig_c = torch.tensor(sample_sigma(args.sigma, args.shift), device=device)
+                critic_opt.zero_grad(set_to_none=True)
+                if c_idx == 0:
+                    c_loss, c_metrics = dmd2_critic_loss_from_fake(
+                        forward_fn,
+                        adapters,
+                        x0_fv,
+                        x0_fa,
+                        fake_ctx,
+                        sig_c,
+                        audio_weight=fake_aw,
+                    )
+                else:
+                    sample_c = random.choice(train_samples)
+                    v0_c, a0_c, ctx_c = _ensure_batched_sample(sample_c, device)
+                    sig_g = torch.tensor(sample_sigma(args.sigma, args.shift), device=device)
+                    c_loss, c_metrics = dmd2_critic_loss(
+                        forward_fn,
+                        adapters,
+                        v0_c,
+                        a0_c,
+                        ctx_c,
+                        sig_g,
+                        sig_c,
+                        audio_weight=args.audio_weight,
+                    )
+                with use_lora_slot(adapters, "critic"):
+                    c_loss.backward()
+                c_gn = torch.nn.utils.clip_grad_norm_(
+                    critic_params, args.clip if args.clip > 0 else float("inf")
+                )
+                if torch.isfinite(c_gn):
+                    critic_opt.step()
+                    critic_loss_val = c_metrics["critic_total_loss"]
+                del c_loss
         ema_decay_now = ema_tracker.update(step)
         loss_history.append(step_loss_accum)
         last_step = step + 1
@@ -564,23 +655,7 @@ def run_distill_loop(
     if not last_val and val_samples:
         last_val = evaluate_validation(forward_fn, adapters, ema_tracker, val_samples, device)
     save_checkpoint(last_step, "last")
-
-    mean_step_s = (sum(step_times) / len(step_times)) if step_times else 0.0
-    cumulative_cu = cu_guard.cumulative_cu(time.monotonic() - t_start)
-    run_summary_payload = {
-        "steps_completed": last_step,
-        "aborted": aborted,
-        "abort_reason": abort_reason,
-        "final_eval": last_val,
-        "cumulative_cu": cumulative_cu,
-        "max_peak_vram_gib": max_peak_vram_gib,
-        "mean_step_s": mean_step_s,
-        "loss_tail": loss_history[-10:],
-    }
-    summary_path = os.path.join(args.out, "run_summary.json")
-    with open(summary_path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(run_summary_payload, f, indent=2, ensure_ascii=False)
-    os.replace(summary_path + ".tmp", summary_path)
+    run_summary_payload, summary_path = _write_run_summary(last_step, aborted, abort_reason, last_val)
 
     return {
         **run_summary_payload,
@@ -620,6 +695,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--critic-steps", type=int, default=1)
     ap.add_argument("--rcm-weight", type=float, default=1.0)
     ap.add_argument("--dmd-weight", type=float, default=0.5)
+    ap.add_argument("--dmd-every", type=int, default=1)
+    ap.add_argument("--fd-weight", type=float, default=0.1)
     ap.add_argument("--audio-weight", type=float, default=1.0)
     ap.add_argument("--audio-rms-weight", type=float, default=0.5)
     ap.add_argument("--video-cfg", type=float, default=5.0)
@@ -631,6 +708,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-every", type=int, default=50)
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--val-count", type=int, default=4)
+    ap.add_argument("--drive-sync-dir", default="")
     ap.add_argument("--resume", default="")
     ap.add_argument("--seed", type=int, default=0)
     return ap

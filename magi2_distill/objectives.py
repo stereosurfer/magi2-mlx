@@ -460,3 +460,216 @@ def dmd2_generator_loss(
 
     metrics["dmd_total_loss"] = float(total_loss.detach().item())
     return total_loss, metrics
+
+
+def dmd2_critic_loss_from_fake(
+    forward_fn: ForwardFn,
+    adapters: dict[str, MultiSlotLoRAParametrization],
+    x0_fake_v: torch.Tensor,
+    x0_fake_a: torch.Tensor,
+    cond_context: torch.Tensor,
+    sigma_critic: torch.Tensor,
+    noise_critic_v: torch.Tensor | None = None,
+    noise_critic_a: torch.Tensor | None = None,
+    audio_weight: float = 1.0,
+    critic_slot: str = "critic",
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Fake-score denoising regression reusing precomputed detached ``x0_fake``."""
+    s_c = sigma_critic.to(device=x0_fake_v.device, dtype=torch.float32).clamp(1e-3, 0.999)
+    has_audio = x0_fake_a.numel() > 0 and audio_weight > 0.0
+
+    with torch.no_grad():
+        x0_v = x0_fake_v.detach().float()
+        x0_a = x0_fake_a.detach().float()
+        eps_v = torch.randn_like(x0_v) if noise_critic_v is None else noise_critic_v.float()
+        eps_a = torch.randn_like(x0_a) if noise_critic_a is None else noise_critic_a.float()
+        video_c = ((1.0 - s_c) * x0_v + s_c * eps_v).to(x0_fake_v.dtype)
+        audio_c = ((1.0 - s_c) * x0_a + s_c * eps_a).to(x0_fake_a.dtype) if has_audio else x0_fake_a
+        target_v = eps_v - x0_v
+        target_a = eps_a - x0_a
+
+    with use_lora_slot(adapters, critic_slot):
+        v_crit_v, v_crit_a = forward_fn(video_c, audio_c, cond_context, s_c)
+
+    loss_v = F.mse_loss(v_crit_v.float(), target_v)
+    metrics: dict[str, float] = {"critic_video_loss": float(loss_v.detach().item())}
+    total_loss = loss_v
+
+    if has_audio:
+        loss_a = F.mse_loss(v_crit_a.float(), target_a)
+        total_loss = total_loss + audio_weight * loss_a
+        metrics["critic_audio_loss"] = float(loss_a.detach().item())
+    else:
+        metrics["critic_audio_loss"] = float("nan")
+
+    metrics["critic_total_loss"] = float(total_loss.detach().item())
+    return total_loss, metrics
+
+
+def hybrid_student_loss(
+    forward_fn: ForwardFn,
+    adapters: dict[str, MultiSlotLoRAParametrization],
+    video0: torch.Tensor,
+    audio0: torch.Tensor,
+    cond_context: torch.Tensor,
+    uncond_context: torch.Tensor,
+    sigma_t: torch.Tensor,
+    sigma_dmd: torch.Tensor | None = None,
+    dt: float = 0.1,
+    noise_video: torch.Tensor | None = None,
+    noise_audio: torch.Tensor | None = None,
+    noise_dmd_v: torch.Tensor | None = None,
+    noise_dmd_a: torch.Tensor | None = None,
+    teacher_cfg: CFGTeacherConfig = CFGTeacherConfig(),
+    ema_tracker: EMALoRATracker | None = None,
+    audio_weight: float = 1.0,
+    audio_rms_weight: float = 0.5,
+    fd_weight: float = 0.0,
+    fd_eps: float = 0.02,
+    huber_c: float = 1e-3,
+    rcm_weight: float = 1.0,
+    dmd_weight: float = 0.5,
+    run_dmd: bool = True,
+    student_slot: str = "student",
+    critic_slot: str = "critic",
+) -> tuple[torch.Tensor, dict[str, float], tuple[torch.Tensor, torch.Tensor]]:
+    """Fused single-student-forward hybrid loss (rCM + optional DMD2) returning detached x0_hat."""
+    s_t = sigma_t.to(device=video0.device, dtype=torch.float32).clamp(1e-3, 0.999)
+    s_r = (s_t - dt).clamp_min(0.0)
+    video_t, audio_t, _, _ = _noise_inputs(video0, audio0, s_t, noise_video, noise_audio)
+    has_audio = audio0.numel() > 0 and audio_weight > 0.0
+
+    with torch.no_grad():
+        v_cfg_v, v_cfg_a = compute_cfg_teacher_velocity(
+            forward_fn,
+            adapters,
+            video_t,
+            audio_t,
+            cond_context,
+            uncond_context,
+            s_t,
+            cfg_config=teacher_cfg,
+        )
+        ds = s_t - s_r
+        video_r = (video_t.float() - ds * v_cfg_v).to(video0.dtype)
+        audio_r = (audio_t.float() - ds * v_cfg_a).to(audio0.dtype) if has_audio else audio_t
+
+        if float(s_r.item()) > 1e-6:
+            with use_lora_slot(adapters, student_slot):
+                if ema_tracker is not None:
+                    with ema_tracker.apply_shadow():
+                        v_r_v, v_r_a = forward_fn(video_r, audio_r, cond_context, s_r)
+                else:
+                    v_r_v, v_r_a = forward_fn(video_r, audio_r, cond_context, s_r)
+            x0_target_v = video_r.float() - s_r * v_r_v.float()
+            x0_target_a = audio_r.float() - s_r * v_r_a.float() if has_audio else audio_r.float()
+        else:
+            x0_target_v = video_r.float()
+            x0_target_a = audio_r.float()
+
+        v_mf_target_v = (video_t.float() - x0_target_v) / s_t.clamp_min(1e-4)
+        v_mf_target_a = (
+            (audio_t.float() - x0_target_a) / s_t.clamp_min(1e-4)
+            if has_audio
+            else audio_t.float()
+        )
+
+        use_fd = fd_weight > 0.0 and float(s_t.item()) > fd_eps
+        if use_fd:
+            s_h = (s_t - fd_eps).clamp_min(0.0)
+            dh = s_t - s_h
+            video_h = (video_t.float() - dh * v_cfg_v).to(video0.dtype)
+            audio_h = (audio_t.float() - dh * v_cfg_a).to(audio0.dtype) if has_audio else audio_t
+            with use_lora_slot(adapters, student_slot):
+                v_h_v, v_h_a = forward_fn(video_h, audio_h, cond_context, s_h)
+            x0_fd_v = video_h.float() - s_h * v_h_v.float()
+            x0_fd_a = audio_h.float() - s_h * v_h_a.float() if has_audio else audio_h.float()
+
+    with use_lora_slot(adapters, student_slot):
+        v_stu_v, v_stu_a = forward_fn(video_t, audio_t, cond_context, s_t)
+
+    x0_hat_v = video_t.float() - s_t * v_stu_v.float()
+    x0_hat_a = audio_t.float() - s_t * v_stu_a.float() if has_audio else audio0.float()
+
+    rcm_v = pseudo_huber_loss(v_stu_v, v_mf_target_v, c=huber_c)
+    if use_fd:
+        rcm_v = rcm_v + fd_weight * pseudo_huber_loss(x0_hat_v, x0_fd_v, c=huber_c)
+    rcm_loss = rcm_v
+    metrics: dict[str, float] = {"rcm_video_loss": float(rcm_v.detach().item())}
+
+    if has_audio:
+        rcm_a = pseudo_huber_loss(v_stu_a, v_mf_target_a, c=huber_c)
+        if use_fd:
+            rcm_a = rcm_a + fd_weight * pseudo_huber_loss(x0_hat_a, x0_fd_a, c=huber_c)
+        rms_reg = audio_rms_loss(x0_hat_a, audio0)
+        rcm_loss = rcm_loss + audio_weight * rcm_a + audio_rms_weight * rms_reg
+        metrics["rcm_audio_loss"] = float(rcm_a.detach().item())
+        metrics["audio_rms_loss"] = float(rms_reg.detach().item())
+        metrics["audio_rms_rel_diff"] = compute_audio_rms_rel_diff(x0_hat_a.detach(), audio0)
+    else:
+        metrics["rcm_audio_loss"] = float("nan")
+        metrics["audio_rms_loss"] = 0.0
+        metrics["audio_rms_rel_diff"] = 0.0
+
+    total_loss = rcm_weight * rcm_loss
+
+    if run_dmd and dmd_weight > 0.0:
+        s_d = (
+            sigma_dmd.to(device=video0.device, dtype=torch.float32).clamp(1e-3, 0.999)
+            if sigma_dmd is not None
+            else s_t
+        )
+        with torch.no_grad():
+            x0_v_det = x0_hat_v.detach()
+            x0_a_det = x0_hat_a.detach()
+            eps_v = torch.randn_like(x0_v_det) if noise_dmd_v is None else noise_dmd_v.float()
+            eps_a = torch.randn_like(x0_a_det) if noise_dmd_a is None else noise_dmd_a.float()
+            video_d = ((1.0 - s_d) * x0_v_det + s_d * eps_v).to(video0.dtype)
+            audio_d = ((1.0 - s_d) * x0_a_det + s_d * eps_a).to(audio0.dtype) if has_audio else audio0
+
+            v_real_v, v_real_a = compute_cfg_teacher_velocity(
+                forward_fn,
+                adapters,
+                video_d,
+                audio_d,
+                cond_context,
+                uncond_context,
+                s_d,
+                cfg_config=teacher_cfg,
+            )
+            with use_lora_slot(adapters, critic_slot):
+                v_fake_v, v_fake_a = forward_fn(video_d, audio_d, cond_context, s_d)
+
+            # KNOWN ISSUE (G2 v1 post-mortem — see README / docs/BENCHMARKS.md):
+            # Dividing (x0_fake - x0_real) by mean(|x0_v_det - x0_real_v|) collapses the
+            # denominator as the student approaches the CFG teacher, over-amplifying DMD2
+            # gradients into severe contrast over-saturation & +63%..+75% audio latent RMS
+            # overshoot at scale=1.0. For G2 v2, clamp/replace norm_v/norm_a, use
+            # DEFAULT_NEGATIVE_PROMPT for uncond_context, and set audio_cfg_rescale >= 0.5.
+            x0_real_v = video_d.float() - s_d * v_real_v.float()
+            x0_fake_v = video_d.float() - s_d * v_fake_v.float()
+            norm_v = (x0_v_det - x0_real_v).abs().mean().clamp_min(1e-4)
+            grad_v = (x0_fake_v - x0_real_v) / norm_v
+            target_v = (x0_v_det - grad_v).detach()
+
+            if has_audio:
+                x0_real_a = audio_d.float() - s_d * v_real_a.float()
+                x0_fake_a = audio_d.float() - s_d * v_fake_a.float()
+                norm_a = (x0_a_det - x0_real_a).abs().mean().clamp_min(1e-4)
+                grad_a = (x0_fake_a - x0_real_a) / norm_a
+                target_a = (x0_a_det - grad_a).detach()
+
+        dmd_v = 0.5 * F.mse_loss(x0_hat_v, target_v)
+        dmd_loss = dmd_v
+        metrics["dmd_video_loss"] = float(dmd_v.detach().item())
+        if has_audio:
+            dmd_a = 0.5 * F.mse_loss(x0_hat_a, target_a)
+            dmd_loss = dmd_loss + audio_weight * dmd_a
+            metrics["dmd_audio_loss"] = float(dmd_a.detach().item())
+        else:
+            metrics["dmd_audio_loss"] = float("nan")
+        metrics["dmd_total_loss"] = float(dmd_loss.detach().item())
+        total_loss = total_loss + dmd_weight * dmd_loss
+
+    metrics["total_loss"] = float(total_loss.detach().item())
+    return total_loss, metrics, (x0_hat_v.detach(), x0_hat_a.detach())

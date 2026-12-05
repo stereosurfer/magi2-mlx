@@ -6,10 +6,71 @@
 
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.32.5-000000?logo=apple)](https://github.com/ml-explore/mlx)
 [![Model](https://img.shields.io/badge/Model-MAGI--2--preview%20(114B%20MoE)-blue)](https://huggingface.co/sand-ai/MAGI-2-preview)
+[![Status](https://img.shields.io/badge/Status-研究里程碑完結%20(v0.3.0)-informational)](#專案狀態我們只做到這裡的真實理由與-minimax-h3-同題對打)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
 [![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20Community-orange)](THIRD_PARTY_NOTICES.md)
 
+> **專案狀態公告（`v0.3.0` — 研究里程碑完結，歡迎社群接手剩餘缺口）：**
+> 我們已經達成這趟研究的核心工程目標——在 Apple Silicon 純 MLX、零 PyTorch 推論依賴下全常駐跑通 Sand.ai 114B MoE **MAGI-2 Preview**，單次前向反超雲端 A100-40GB SSD 串流、在 A100-80GB 跑完 350 步雲端蒸餾，並在 M5 Max 實機跑通真 1-NFE 無 CFG 推理（`540p 5s` 降至 `6.78 分鐘`）。**然而，在對同一份 5 秒花市人像英語對白提示詞進行「2.2×–2.5× 重點區域追蹤放大圖」的嚴格同機盲測對打後（對決 Apple Silicon Metal4 上的 MiniMax H3 `pi-H3 1.5 4-step DWD`），我們決定只做到這裡、不再繼續投入算力重訓 `G2 v2` 或優化 Refiner。** 所有驗證程式碼、實測數據、蒸餾踩坑覆盤與局部放大對比圖皆如實公開如下——**非常鼓勵有興趣的朋友直接 fork 接手，去解我們標出來的剩餘幾個洞！**
+
 > **重要範圍與授權說明：** 本倉庫執行的是 **MAGI-2 Preview**（約 114B 總參數 / 約 6B 活化參數，2026 年 8 月開源、Apache-2.0），搭配 [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) 量化專家權重；**不是**尚未開源權重的 480B 旗艦版。音訊解碼器採用 `stable-audio-open-1.0`（**Stability AI Community License**，詳見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+
+---
+
+## 專案狀態：我們只做到這裡的真實理由與 MiniMax H3 同題對打
+
+我們一開始看 `6.78 分鐘` 蒸餾版（`scale=0.20`、16 步無 CFG）的 `540p` 整圖縮圖時曾以為非常驚豔。**但當我們放棄只看縮圖，改做「2.2×–2.5× 重點區域（連續 4 幀臉眼嘴、手部觸花動態、針織／花瓣高頻紋理）局部追蹤放大圖」，並拿完全相同的 5 秒花市人像英語對白題目在同台 M5 Max 上跑 MiniMax H3（`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4）正面對打後，結果徹底改寫了我們的決策：**
+
+| 實測指標（同台 M5 Max 128 GB、同為 `896×512` 5 秒花市人像英語對白題目） | **MiniMax H3（`pi-H3 1.5 4-step DWD`）** | **MAGI-2 MLX 40 步（`sb_balanced + accel_balanced`）** | **MAGI-2 MLX 16 步蒸餾（`G2 v1`, `scale=0.20`）** |
+| --- | --- | --- | --- |
+| **生成耗時** | **`62.05 s`（`1.03 分`）** | `1,254.40 s`（`20.91 分`） | `406.9 s`（`6.78 分`，較 40 步快 `3.08×`） |
+| **峰值 GPU / 統一記憶體** | **`~8.6 GiB`**（INT8 Attn 快取） | `70.37 GiB`（`0` swap） | `70.37 GiB`（`0` swap，零額外 LoRA 記憶體） |
+| **原生幀率 / 音訊取樣率** | **`24 fps`**（`124` 幀） / `32 kHz` 立體聲 | `12.5 fps`（`61` 幀） / `44.1 kHz` 立體聲 | `12.5 fps`（`61` 幀） / `44.1 kHz` 立體聲 |
+| **2.2× 臉部與連續幀嘴型** | **勝出**：自然啞光實拍膚質、說話圓唇「oo／ah」與自然眨眼演技生動 | 單幀髮絲睫毛極銳利，但膚質偏 AI 亮面感且說話高峰連 4 幀嘴角幾乎定格 | **放大現形**：額頭中央 6 幀固定出現褐色噪點斑、唇齒邊界偏糊 |
+| **2.3× 手部觸花 4 幀追蹤** | **勝出**：右手自然伸入 → 輕觸向日葵 → 流暢收回出鏡（帶 24fps 真實動態模糊） | 手指與花蕊靜態如單眼照，但摸上去後定格像雕像幾乎不動 | 同樣定格、手指偏蠟化，且粉紅牡丹融成深邊紫紅蠟塊 |
+| **2.2× 高頻紋理與背景** | 黃色針織、綠松石項鍊、花束與散景自然（略帶 4 步柔焦） | **勝出（靜態微銳度王）**：針織紋、項鍊、向日葵籽與背景鬱金香全如單眼照 | 針織變糊塊、**綠松石項鍊消失**、背景花籃融成油畫色塊 |
+| **實聽人聲與高頻頻譜** | **`-17.87 dB`**，開頭自然輕笑吸氣＋語氣生動有感染力（`8–16 kHz` 佔 `0.22%`） | `-31.0 dB`，咬字清晰、**高頻空氣感最高（`8–16 kHz` 佔 `0.63%`）**，語氣較平 | `-31.0 dB`，聽得懂但高頻驟降 6 倍（`8–16 kHz` 僅 **`0.10%`**，比 32kHz H3 更悶） |
+
+### 2.2×–2.5× 重點區域追蹤放大實證（絕不要只看縮圖評測影片模型！）
+
+| 說話高峰連續 4 幀臉眼嘴放大（`showdown_roi_lipsync_consec.jpg`） | 手部觸碰向日葵 4 幀追蹤放大（`showdown_roi_hand_bouquet.jpg`） |
+| :---: | :---: |
+| <img src="assets/showdown_roi_lipsync_consec.jpg" width="440" alt="2.2倍放大連續4幀臉部與嘴型三方對照：H3 pi-1.5 vs MAGI-2 40步 vs MAGI-2 16步" /> | <img src="assets/showdown_roi_hand_bouquet.jpg" width="440" alt="2.3倍放大4幀手部觸碰向日葵三方對照：H3 pi-1.5 vs MAGI-2 40步 vs MAGI-2 16步" /> |
+
+<p align="center">
+  <img src="assets/showdown_roi_textures.jpg" width="660" alt="2.2倍放大髮絲、黃色針織、綠松石項鍊、花束與背景鬱金香三方對照" />
+</p>
+
+### 誠實的工程決策總結
+- **為什麼我們只做到這裡**：MAGI-2 Preview 本質上是 **114B MoE（NVFP4 仍重 `66.9 GiB`）**，統一記憶體頻寬決定了它在 Mac 本機的物理速度上限。即使再投入算力修好 `G2 v2` 壓到 8–12 步（估 `3.5–5 分鐘`、`70 GiB`、`12.5 fps`），在日常影音產製上仍打不過輕量 4 步原生 Metal 引擎（如 MiniMax H3 僅 `1 分鐘`、`8.6 GiB`、`24 fps`）；而 MAGI-2 唯一勝出的「40 步靜態微銳度」一壓縮步數就會大幅折損。同樣地，`6.72B` `1080p` Refiner 綁死在 Wan2.2 48 通道潛空間（跑 5 秒需約 40 分鐘），無法外溢給非 Wan2.2 引擎使用，因此我們選擇到此收官。
+- **這個倉庫依然留下的真實價值**：一套零 PyTorch、全 Apache-2.0、完整實測驗證過的 Apple Silicon MLX 百億級 NVFP4 MoE 視聽模型工程實作範本（含 `18.7×` NAX 修正、Selected-KV／Self-Block 3D 稀疏注意力、時間分塊 `Conv2d` VAE、零額外記憶體原地 LoRA 合併、真 1-NFE 無 CFG 推理，以及完整的雲端蒸餾除錯紀錄）。
+
+---
+
+## 雲端蒸餾覆盤（A100-80GB `G1/G2` 350 步 → 本機 `G3` 16 組根因隔離）
+
+我們於 Colab `A100-SXM4-80GB` 完成 `350/400` 步單前向融合 `rCM + DMD2` 蒸餾（實作 Ampere SM 80 `uint8` E4M3FN 位元解碼 Triton 補丁達 `0 diff`、單步 `151.21 s`、峰值 `37.99 GiB`、`step 150` `val_loss=0.5072` / `step 350` `0.5152`），拉回 M5 Max 實跑 **16 組隔離實驗**（`272p 5s`、`272p 2s`、`540p 5s`）：
+
+<p align="center">
+  <img src="assets/g3_distill_isolation_f24.jpg" width="840" alt="272p 雪狐 G3 蒸餾五組根因隔離對照圖" />
+</p>
+
+1. **排除 MLX 載入與 `native` 綁定問題**：838 組 native 權重與底模 `cos = 0.9999–1.0000`；純 `NativeOnly`（`alpha_scale=0.0, native_blend=1.0`，圖二）畫面完全自然乾淨（`clip = 3.31%`）。
+2. **鎖定 `scale=1.0` 過飽和元兇**：即使縮回與訓練完全等長的 `2.0s`（圖四，`clip = 17.09%`, `lat_a = +74.8%`），`scale=1.0` `UniPC-2` 反而更嚴重過曝。根因在 [`magi2_distill/objectives.py`](magi2_distill/objectives.py) 的 DMD2 梯度 `grad = (x0_fake - x0_real) / mean(|x0_gen - x0_real|)`：當學生逼近 CFG=5/7 老師時分母塌縮導致過度推升對比，加上未 rescale 的 `audio_cfg = 7.0`（`audio_cfg_rescale = 0.0`）與用 0 token 空張量 `empty_ctx` 取代 `DEFAULT_NEGATIVE_PROMPT`。
+3. **一致性採樣（`CM-ReNoise`）與音訊解耦發現**：改用 8 步 `CM-ReNoise`（`35.8 s`, `11.8×`）能立刻解除視訊過飽和，但隨機重加噪會摧毀 AudioVAE 相位連貫性（變 `-97.5%` 靜音）；改採 **視訊 `CM-ReNoise 8s` ＋ 音訊確定性 `Euler 8s` 解耦**（圖五，`2.0s` 僅 `16.8 s`）即可同時保住自然毛髮並將音訊救回 `-28.5%`。
+4. **`v0.3.0` 同步修好的兩項本機 MLX 引擎升級**：`magi2_mlx/solver.py`＋`run_magi2_local_mvp.py` 補齊真 1-NFE 無 CFG 路徑（`--video-cfg 1.0 --audio-cfg 1.0`）；`magi2_accel_ext/lora_mlx.py` 補齊 `retain_base_snapshot=False` 逐層原地合併（消除掛載 40 層 LoRA 時原本 `+13 GiB` 的舊權重快照記憶體尖峰，位元誤差 `0.0`）。
+
+---
+
+## 剩下的洞——歡迎有興趣的社群朋友接手攻克！
+
+我們停在 `v0.3.0` 這個完整里程碑，以下 5 個明確的待解缺口與對應檔案位置直接留給想繼續挑戰的開發者：
+
+1. **修正 `G2 v2` 少步蒸餾（`magi2_distill/objectives.py`、`train_distill.py`）**：將 `hybrid_student_loss` / `dmd2_generator_loss` 裡會塌縮的 `norm_v`／`norm_a` 分母改為安全限幅或固定尺標（或先跑純 Guided Velocity + rCM）、把 `empty_ctx` 換成真正的 `DEFAULT_NEGATIVE_PROMPT`、加上 `audio_cfg_rescale >= 0.5`、混訓 2–5 秒片段，並用 **實跑 8–16 步解碼＋局部放大圖＋實測 WAV RMS** 當驗收閘門（切勿只看單步 `sigma=0.5` loss）。
+2. **加入視訊／音訊解耦一致性採樣器（`run_magi2_local_mvp.py`）**：實作視訊走隨機 `CM-ReNoise`、音訊走確定性 `Euler`/`UniPC` 的解耦選項，讓 8 步（`272p ~35 s`／`540p ~3.3 分`）不再把 AudioVAE 變成靜音。
+3. **打通 64 GB Mac 的 40 層 DiT 串流（`magi2_mlx/stfile.py` → `model.py`）**：`StreamedLayerSource` 與 `MixedLayerSource`（16 KiB `F_NOCACHE`）已經在 62 層文字編碼器驗證完畢，但尚未接進 40 層 DiT 主迴圈。
+4. **`1080p@25fps` Refiner 乾淨潛空間直通與加速（`magi2_refiner_mlx/pipeline.py`）**：將 `--input-latent` 與 25 fps FP32 解碼封裝直接接進 `pipeline.py`（避開 MP4 重編碼噪點），並嘗試對 30 層 Window-Local GQA Refiner 做量化或核心融合以壓低目前約 `40 分鐘` 的 5 步耗時。
+5. **M1–M4 Max／Ultra 實測與自訂 Metal 稀疏注意力核心**：補測非 NAX 世代 Apple Silicon 效能，或將 Selected-KV 區塊稀疏注意力融合為原生 Metal Kernel。
 
 ---
 
@@ -81,7 +142,7 @@
   - **提示詞擴寫用戶端（`omlx_enhancer.py`）**：純標準庫 OpenAI 相容介面，內附原廠 T2V／I2V 提示詞範本（`magi2_mlx/prompts/{t2v,i2v}.md`）。
 - **純 MLX `TurboVAED` ＋ `AudioVAE`（`magi2_vae_mlx/`）**：時間分塊 `mx.conv2d` 拆解讓 `TurboVAED` 解碼峰值狂降 **`6.6×`**（`10.80 -> 1.64 GiB`，與 `nn.Conv3d` 誤差 `0.0`）；搭配 Oobleck `AudioVAE` 與純 MLX `441/512` 傅立葉重採樣（與 SciPy 差 `5.36e-7`）。
 - **純 MLX `1080p@25fps` Refiner（`magi2_refiner_mlx/`）**：30 層 Window-Local GQA `6.72B` 模型（`280/280` tensors `strict=True`），透過 chunk/layer 邊界 `mx.eval()` 將 `1920×1088@25fps` 5 步精修峰值鎖定在 **`46.492 GiB`**（`0` swap）。
-- **LoRA 靜態融合／熱抽換（`magi2_accel_ext/lora_mlx.py`）與單卡 H100 蒸餾套件（`magi2_distill/`）**：支援零額外延遲合併與 `0.0` 誤差快照還原，並提供 `rCM` ＋ 雙 LoRA `DMD2` 蒸餾程式（含 Gate G activation-checkpointing LoRA 槽位隔離、順序化 hybrid 反向傳播與分段斷點續訓）與 Colab 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）。
+- **LoRA 靜態融合／原地低記憶體合併（`magi2_accel_ext/lora_mlx.py`）與雲端蒸餾套件（`magi2_distill/`）**：支援零額外延遲合併、`0.0` 誤差快照還原，以及 **`retain_base_snapshot=False` 逐層原地合併**（消除 40 層全模型掛載 LoRA 時 `+13 GiB` 舊權重快照尖峰）與真 **1-NFE 無 CFG 推理**（`--video-cfg 1.0 --audio-cfg 1.0`、`--lora-native-blend`、`--text-embeds`），並附單前向融合 `rCM` ＋ 雙 LoRA `DMD2` 蒸餾程式與 Colab 筆記本（`MAGI2_H100_Distillation_G1_G2.ipynb`）。
 
 ---
 
@@ -98,6 +159,9 @@
 | 272p 5s 40 步 `sb_balanced_accel_balanced`（50 NFE） | **實測** | **`252.00 s`（`4.20 分鐘`）**（較 `dense_off` **1.677×**、較 MVP **2.99×**） | `69.03 GiB` |
 | 540p 5s 40 步雪狐（`sb_balanced_accel_balanced`, 47 NFE） | **實測** | **`1,156.94 s`（`19.28 分鐘`）** + `6.20 s` 解碼 *(首支 540p 測試：單一雪球遮擋與 `1.0` 瞬態；乾淨 540p 品質已由下方人像實證)* | `70.33 GiB` |
 | 540p 5s 40 步花市人像＋英語對話（即時 `OptiQ-4bit`, 51 NFE） | **實測** | **`1,254.40 s`（`20.91 分鐘`）** + `8.73 s` 解碼 *(語音 `-29.92 dB` 零破音)* | `70.37 GiB` |
+| 540p 5s 16 步無 CFG 蒸餾花市人像（`G2 v1`, `scale=0.20`, 16 NFE） | **實測** | **`406.9 s`（`6.78 分鐘`，較 40 步快 `3.08×`）** + `9.20 s` 解碼 *(2.2× 放大檢出額頭斑點與材質糊化)* | `70.37 GiB` |
+| 272p 5s 16／12 步無 CFG ／ 8 步 `CM-ReNoise`（真 1-NFE） | **實測** | **`72.0 s`（16 步）／ `64.3 s`（12 步）／ `35.8 s`（CM 8 步，`11.8×`）** *(詳見 G3 覆盤)* | `69.01 GiB` |
+| 同題實測對照：MiniMax H3（`pi-H3 1.5 4-step DWD`, 同台 M5 Max, 540p 5.17s） | **實測** | **`62.05 s`（`1.03 分鐘`）** @ **`24 fps`** *(2.2× 放大下於嘴型、手部動態、自然膚質全勝)* | **`~8.6 GiB`** |
 | `Qwen3.5-27B-OptiQ-4bit` 62 層串流編碼（`[11, 5120]`） | **實測** | **`1.969 s`**（對齊上游 BF16 **`cos = 0.9903 / 0.9830`**） | **`0.772 GiB`** |
 | `Wan2.2` I2V Encoder（`256×448` -> `[1,48,1,16,28]`） | **實測** | **`0.251 s`**（`FP32 rel_l2 = 2.60e-5`） | `2.672 GiB` |
 | `1080p@25fps` Refiner（`6.72B`, `1920×1088`, 5 步） | **實測** *(MP4 輸入測試)* | **`2,427.48 s`**（Stage 2 `2,242.93 s`，`0` swap） | **`46.492 GiB`** |
@@ -158,8 +222,10 @@ python run_magi2_local_mvp.py generate \
 # 註：--taylor-mode o2_step_d05 --enable-cfg-cache 屬近似快速採樣路徑；若需嚴格 Seed 復現或像素對齊編輯，請拿掉這兩個旗標（或改用無損 1.78× Kernel-Turbo 之 --preset dense）。
 # 選用 I2V 首幀條件（加在 generate 後面）：
 #   --i2v-image path/to/first_frame.png --wan22-vae-weights weights/ckpt/vae/Wan2.2_VAE.pth --i2v-normalize
-# 選用 LoRA 適配器（加在 generate 後面）：
-#   --lora-adapter path/to/adapter.safetensors --lora-scale 1.0
+# 選用 LoRA 適配器＋真 1-NFE 無 CFG 推理（加在 generate 後面）：
+#   --lora-adapter path/to/adapter.safetensors --lora-scale 0.20 --lora-native-blend 0.20 --video-cfg 1.0 --audio-cfg 1.0
+# 選用已預先編碼的文字向量（跳過載入 Qwen3.5）：
+#   --text-embeds outputs/text_embeds.safetensors
 
 # 在獨立乾淨 OS 程序中解碼並封裝 MP4（自動釋放 DiT 記憶體）
 python run_magi2_local_mvp.py decode \
@@ -172,7 +238,7 @@ python run_magi2_local_mvp.py decode \
 ### 4. 執行 1080p Refiner（乾淨潛空間直通或實驗性 MP4 管線）
 ```bash
 # 方案 A（推薦用於乾淨預覽潛空間）：直接對已保存的 540p/272p latent 進行三線性上採樣與 1080p 精修
-# （magi2_refiner_mlx.pipeline 單指令 --input-latent ＋ 25fps FP32 解碼封裝將於後續補齊。）
+# （magi2_refiner_mlx.pipeline 單指令 --input-latent ＋ 25fps FP32 解碼封裝留待社群接手補齊。）
 python run_magi2_local_mvp.py refine \
   --weights weights/ckpt/refiner \
   --input-video outputs/magi2_540p_5s_latents.safetensors \
@@ -215,8 +281,8 @@ magi2-mlx/
 ├── attn_lab/                # Attention Lab：稀疏 vs. 稠密 vs. 4D bool mask 實測套件
 ├── accel_lab/               # 各層校準之 3D block-sparse 排程檔（quality / balanced / fast）
 ├── scripts/                 # 離線權重下載、校驗與 OptiQ-4bit 16 KiB 分片轉換腳本
-├── assets/                  # 實測 540p 人像與 272p 示範 GIF、關鍵幀與對比圖
-├── docs/                    # 完整雙語基準測試數據與 8 個工程技術轉折報告
+├── assets/                  # 實測 540p 人像與 272p 示範 GIF、2.2× 局部放大三方對打與 G3 隔離診斷圖
+├── docs/                    # 完整雙語基準數據、G1–G3 蒸餾覆盤、H3 對打與 11 個工程技術轉折報告
 ├── run_magi2_local_mvp.py   # 子程序記憶體隔離的本機生成／解碼／精修 CLI
 ├── benchmark_zero_train_accel.py  # Wave 3 端到端零訓練加速 A/B 基準腳本
 ├── benchmark_sparse_ladder.py     # 多檔位區塊稀疏對照基準腳本
@@ -230,12 +296,13 @@ magi2-mlx/
 
 ---
 
-## 目前限制與後續計畫
+## 目前限制與封存交接狀態（`v0.3.0` 研究完結）
 
+- **主動開發止步於 `v0.3.0`**：基於上方與 [MiniMax H3 同題 2.2× 局部放大對打](#專案狀態我們只做到這裡的真實理由與-minimax-h3-同題對打) 的實測證據，我們決定不再繼續投入點數與時間做 `G2 v2` 重訓或 `1080p Refiner` 加速；歡迎任何有興趣的開發者依 [剩下的洞](#剩下的洞歡迎有興趣的社群朋友接手攻克) 接手推進。
 - **零訓練加速的軌跡取捨**：`sb_balanced + TaylorSeer + CFG-Cache` 已於 540p 人像對話與 272p 雪狐驗證畫質與音訊穩定，但屬近似快速採樣路徑，精確像素軌跡會與 Dense 版略有偏移（例如 272p 像素級 PSNR `16.03 dB`、Latent PSNR `26.08 dB` / `cos = 0.8825`）。若需嚴格 Seed 復現或像素對齊局部重繪，請關閉 `--taylor-mode` 與 `--enable-cfg-cache`（或改用 `--preset dense`）。
-- **1080p Refiner 介面與速度瓶頸**：乾淨潛空間精修已可透過 `run_magi2_local_mvp.py refine --input-video <latents.safetensors>`（內建 `trilinear_upsample_latents`）執行，而 `magi2_refiner_mlx/pipeline.py` 目前僅接受 `--input-mp4`（首次測試誤餵經 H.264 壓縮之 `272p @ 12.5 fps` MP4 曾導致低光噪點與閃爍，應避免使用）。後續規劃於 `pipeline.py` 補上 `--input-latent` 與 25fps FP32 解碼封裝、實測乾淨 `540p -> 1080p` 端到端成品，並加速目前約 `40 分鐘`（`2,427 s`）的 5 步 BF16 推論。
-- **跨世代晶片與 64 GB 記憶體邊界**：40 層 DiT 全常駐仍鎖定 **128 GB 以上 M5 Max**（峰值約 `69–72 GiB`）；M1–M4 Max／Ultra 不具硬體 NAX 且尚未實測（會退回一般 Metal shader）。`magi2_mlx/stfile.py` 已實作 16 KiB `F_NOCACHE` `StreamedLayerSource` / `MixedLayerSource` 元件（目前僅接通 `text_encoder.py`，**尚未串接至 40 層 DiT 主迴圈**），故 64 GB Mac 尚無法執行主模型推論（預計待少步蒸餾降低 NFE 後再行串接）。
-- **雲端少步蒸餾（`magi2_distill/`）**：本機 `G0` mock 與單元測試（含 Gate G activation-checkpointing LoRA 槽位隔離、順序化 hybrid 反向傳播與分段續訓）皆已通過，100 支（65 來源）CC-BY/CC0 資料集與 Colab 筆記本亦已備妥，且已透過雲端 A100-80GB 初次 precompute 實測捉出並修補 Python 3.13 `torch._dynamo` VAE 編譯錯誤（`MAGI2_VAE_NO_COMPILE=1`、`TORCH_COMPILE_DISABLE=1`）；完整 `G1`/`G2` 訓練尚未跑完，本倉庫亦未內含蒸餾 LoRA 權重。
+- **雲端少步蒸餾（`G2 v1` 覆盤）**：已在 A100-80GB 跑完 `350/400` 步融合 `rCM + DMD2`（`151.21 s/step`、`37.99 GiB`），並透過本機 16 組隔離實驗證實 MLX 載入無誤且抓出 `scale=1.0` 過飽和元兇（`objectives.py` DMD2 分母塌縮、無 rescale `audio_cfg=7.0`、0-token `empty_ctx`）。因 `G2 v1` 未通過局部放大 G3 品質門檻，本倉庫刻意**不**附帶該組未達標 LoRA 權重，僅完整公開訓練／除錯程式與修正清單供社群接手。
+- **1080p Refiner 介面與速度瓶頸**：乾淨潛空間精修已可透過 `run_magi2_local_mvp.py refine --input-video <latents.safetensors>` 執行；`magi2_refiner_mlx/pipeline.py` 目前僅接受 `--input-mp4`（切勿餵入經 H.264 壓縮之 `272p @ 12.5 fps` MP4），且 5 步 BF16 耗時約 `40 分鐘`（`2,427 s`），又鎖死於 Wan2.2 48 通道潛空間，故我們未再繼續優化。
+- **跨世代晶片與 64 GB 記憶體邊界**：40 層 DiT 全常駐鎖定 **128 GB 以上 M5 Max**（峰值約 `69–72 GiB`）；M1–M4 Max／Ultra 不具硬體 NAX 且尚未實測。`magi2_mlx/stfile.py` 16 KiB `F_NOCACHE` 串流元件目前僅接通 `text_encoder.py`，尚未接進 40 層 DiT 主迴圈。
 
 ---
 
