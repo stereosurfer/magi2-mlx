@@ -300,7 +300,7 @@ magi2-mlx/
 
 - **主動開發止步於 `v0.3.0`**：基於上方與 [MiniMax H3 同題 2.2× 局部放大對打](#專案狀態我們只做到這裡的真實理由與-minimax-h3-同題對打) 的實測證據，我們決定不再繼續投入點數與時間做 `G2 v2` 重訓或 `1080p Refiner` 加速；歡迎任何有興趣的開發者依 [剩下的洞](#剩下的洞歡迎有興趣的社群朋友接手攻克) 接手推進。
 - **零訓練加速的軌跡取捨**：`sb_balanced + TaylorSeer + CFG-Cache` 已於 540p 人像對話與 272p 雪狐驗證畫質與音訊穩定，但屬近似快速採樣路徑，精確像素軌跡會與 Dense 版略有偏移（例如 272p 像素級 PSNR `16.03 dB`、Latent PSNR `26.08 dB` / `cos = 0.8825`）。若需嚴格 Seed 復現或像素對齊局部重繪，請關閉 `--taylor-mode` 與 `--enable-cfg-cache`（或改用 `--preset dense`）。
-- **雲端少步蒸餾（`G2 v1` 覆盤）**：已在 A100-80GB 跑完 `350/400` 步融合 `rCM + DMD2`（`151.21 s/step`、`37.99 GiB`），並透過本機 16 組隔離實驗證實 MLX 載入無誤且抓出 `scale=1.0` 過飽和元兇（`objectives.py` DMD2 分母塌縮、無 rescale `audio_cfg=7.0`、0-token `empty_ctx`）。因 `G2 v1` 未通過局部放大 G3 品質門檻，本倉庫刻意**不**附帶該組未達標 LoRA 權重，僅完整公開訓練／除錯程式與修正清單供社群接手。
+- **雲端少步蒸餾（`G2 v1` 覆盤）**：已在 A100-80GB 跑完 `350/400` 步融合 `rCM + DMD2`（`151.21 s/step`、`37.99 GiB`），並透過本機 16 組隔離實驗證實 MLX 載入無誤且抓出 `scale=1.0` 過飽和元兇（`objectives.py` DMD2 分母塌縮、無 rescale `audio_cfg=7.0`、0-token `empty_ctx`）。因 `G2 v1` 未通過局部放大 G3 品質門檻，**不另開 Hugging Face 成品倉庫**；僅將第 `350` 步原始除錯權重（[`debug_only_g2v1_step350_oversat_not_for_prod.safetensors`](https://github.com/stereosurfer/magi2-mlx/releases/tag/v0.3.0)，`403 MB`）附掛於 GitHub Release `v0.3.0`，專供社群不重燒 A100 即可本地重現 G3 隔離實驗或測試視訊／音訊解耦採樣器。
 - **1080p Refiner 介面與速度瓶頸**：乾淨潛空間精修已可透過 `run_magi2_local_mvp.py refine --input-video <latents.safetensors>` 執行；`magi2_refiner_mlx/pipeline.py` 目前僅接受 `--input-mp4`（切勿餵入經 H.264 壓縮之 `272p @ 12.5 fps` MP4），且 5 步 BF16 耗時約 `40 分鐘`（`2,427 s`），又鎖死於 Wan2.2 48 通道潛空間，故我們未再繼續優化。
 - **跨世代晶片與 64 GB 記憶體邊界**：40 層 DiT 全常駐鎖定 **128 GB 以上 M5 Max**（峰值約 `69–72 GiB`）；M1–M4 Max／Ultra 不具硬體 NAX 且尚未實測。`magi2_mlx/stfile.py` 16 KiB `F_NOCACHE` 串流元件目前僅接通 `text_encoder.py`，尚未接進 40 層 DiT 主迴圈。
 
