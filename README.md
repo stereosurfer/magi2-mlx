@@ -2,22 +2,81 @@
 
 # MAGI-2 MLX
 
-**Full-resident Apple Silicon MLX inference, Kernel-Turbo, M5 NAX NVFP4 MoE, Self-Block 3D block-sparse attention, zero-training TaylorSeer/CFG-Cache acceleration, offline streaming Qwen3.5 text encoding, I2V, 1080p Refiner, LoRA runtime, and single-H100 distillation kit for Sand.ai's MAGI-2 Preview (114B / 6B active).**
+**Pure-MLX (zero PyTorch) Apple Silicon inference for both Sand.ai's MAGI-2 482B flagship (`~27B` active MoE, 44.1 kHz stereo audio, zero-wait `F_NOCACHE` NVFP4 streaming) and MAGI-2 Preview (114B / 6B active full-resident), plus Kernel-Turbo, M5 NAX NVFP4 MoE, Self-Block 3D sparse attention, TaylorSeer/CFG-Cache, streaming Qwen3.5 text encoding, I2V/R2V, 1080p Refiner, LoRA runtime, and single-H100 distillation kit.**
 
-[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.32.5-000000?logo=apple)](https://github.com/ml-explore/mlx)
-[![Model](https://img.shields.io/badge/Model-MAGI--2--preview%20(114B%20MoE)-blue)](https://huggingface.co/sand-ai/MAGI-2-preview)
-[![Status](https://img.shields.io/badge/Status-Research%20Milestone%20Concluded%20(v0.3.0)-informational)](#project-status-why-we-are-stopping-here--same-prompt-showdown-vs-minimax-h3)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.33.0-000000?logo=apple)](https://github.com/ml-explore/mlx)
+[![Model](https://img.shields.io/badge/Model-MAGI--2%20482B%20%2B%20Preview%20114B-blue)](https://huggingface.co/sand-ai/MAGI-2)
+[![Status](https://img.shields.io/badge/Status-v0.4.0%20482B%20Pure--MLX%20Verified-brightgreen)](#new-in-v040-pure-mlx-magi-2-482b-nvfp4-on-apple-m5-max-128-gb)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
-[![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20Community-orange)](THIRD_PARTY_NOTICES.md)
+[![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20%2F%20EAR__VAE-orange)](THIRD_PARTY_NOTICES.md)
 
-> **Project Status (`v0.3.0` — Research Milestone Concluded, Open for Community Takeover):**
-> We achieved our core engineering goal—running Sand.ai's 114B MoE **MAGI-2 Preview** 100% locally on Apple Silicon MLX with zero PyTorch, beating A100-40GB SSD streaming, completing a 350-step cloud distillation campaign on A100-80GB, and testing true 1-NFE unguided local inference (`6.78 min` @ 540p 5s). **However, after a strict same-prompt, 2.2×–2.5× zoomed-ROI apples-to-apples showdown against MiniMax H3 (`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4) on the same M5 Max, we decided to stop active development here.** All verified code, raw findings, failure post-mortems, and zoomed comparison plates are published openly below—**if you are excited to solve the remaining open holes (DMD2 fix, 64 GB streaming, Refiner speedup), we warmly encourage you to fork and take it further!**
+> **What's New (`v0.4.0` — 482B Flagship Running 100% Pure MLX on M5 Max 128 GB):**
+> Following Sand.ai's open-weights release of **MAGI-2 (482B / ~27B active MoE)**, we added the self-contained **`magi2_482b/`** package and `run_magi2_482b.py` CLI using `mesmertech/MAGI-2-NVFP4` converted to 16 KiB-aligned `.mg2l` shards (`254 GiB` on disk). On **Apple M5 Max 128 GB**, our bounded-RAM `F_NOCACHE` streamer sustains **`13.19–13.97 GiB/s`** with **`wait = 0.02–0.03 s`** (`active = 13.10–13.20 GiB` flat across all 40 layers!), finishing **540p 5s @12.5fps + 44.1 kHz stereo audio** in **`16.45 min`** (6-step DMD2 v3 LoRA) and **`19.30 min`** (8-step No-LoRA `unipc2_bh2_logsnr`) — **faster, cleaner, more photorealistic, and +9 to +11 dB louder than 114B Preview 40-step**.
 
-> **Important scope note:** This repository targets **MAGI-2 Preview** (~114B total / ~6B active parameters, Apache-2.0 open weights released August 2026) using [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) expert checkpoints. Sand.ai has not released open weights for the November 2026 480B flagship model.
+> **Scope & license note:** `magi2_482b/` runs **MAGI-2 482B** (`sand-ai/MAGI-2` via `mesmertech/MAGI-2-NVFP4`, MAGI Model Community License) with `EAR_VAE` 44.1 kHz stereo audio and `TurboVAED` / `Wan2.2_VAE`. The original `magi2_mlx/` package continues to run **MAGI-2 Preview (114B)** (Apache-2.0). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 
-## Project Status: Why We Are Stopping Here & Same-Prompt Showdown vs. MiniMax H3
+## New in `v0.4.0`: Pure-MLX MAGI-2 482B NVFP4 on Apple M5 Max 128 GB
+
+Exact same sunlit flower-market spoken-dialogue prompt (`896×512`, `5.0 s`), same M5 Max 128 GB, zero PyTorch:
+
+<p align="center">
+  <img src="assets/compare_482b_vs_h3_vs_preview.jpg" width="960" alt="4-way full-frame and 2.2x zoomed comparison: H3 pi-1.5 vs MAGI-2 114B Preview 40-step vs MAGI-2 482B 6-step DMD2 vs MAGI-2 482B 8-step No-LoRA UniPC2" />
+</p>
+
+| **482B 6-step DMD2 v3 LoRA (`16.45 min`, `36.99 GiB`)** | **482B 8-step No-LoRA `unipc2_bh2_logsnr` (`19.30 min`, `36.90 GiB`)** |
+| :---: | :---: |
+| <img src="assets/portrait_482b_6step_dmd2.gif" width="440" alt="MAGI-2 482B 6-step DMD2 v3 GIF" /> | <img src="assets/portrait_482b_8step_unipc2.gif" width="440" alt="MAGI-2 482B 8-step No-LoRA UniPC2 GIF" /> |
+
+| Metric (Same M5 Max 128 GB, `896×512` 5s Flower-Market Prompt) | **MiniMax H3 (`pi-H3 1.5` 4s)** | **MAGI-2 114B Preview (40s)** | **482B 6-step DMD2 v3** | **482B 8-step UniPC2 (No-LoRA)** |
+| --- | ---: | ---: | ---: | ---: |
+| **Wall Time** | **`62.05 s`** | `20.91 min` | **`16.45 min`** (`987.2 s`) | **`19.30 min`** (`1,158.0 s`) |
+| **Per-Step Time** | — | `31.36 s` | `145.5–180.8 s` | **`130.7–145.7 s`** |
+| **Resolution / FPS / Frames** | `24 fps` (`124 f`) | `896×512 @ 12.5 fps` | `896×512 @ 12.5 fps` (`65 f`) | `896×512 @ 12.5 fps` (`65 f`) |
+| **SSD Streamed / Throughput** | — | Resident | `1,502 GiB` @ `13.25 GiB/s` | **`2,003 GiB`** @ `13.19 GiB/s` |
+| **Exposed I/O Wait** | — | — | **`0.03 s` total** | **`0.02 s` total** |
+| **Peak MLX Memory** | **`~8.6 GiB`** | `70.37 GiB` | **`36.99 GiB`** | **`36.90 GiB`** |
+| **Audio (SR / RMS / Peak)** | `32 kHz` / `-17.87 dB` / `0.809` | `44.1 kHz` / `-31.0 dB` / `0.170` | `44.1 kHz` / `-21.95 dB` / `0.620` | **`44.1 kHz` / `-19.96 dB` / `0.717`** |
+
+### Key 482B Engineering Highlights & Honest Negative Result
+- **Curing the `46 GiB` Compressor / `5.8 GiB` Swap Cliff (`437 s/step` -> `145 s/step`)**: Streaming 34 distinct `6.955 GiB` MoE shards without capping MLX's Metal buffer cache bloated macOS compressed memory to `46 GiB` + `5.8 GiB` swap (`5.39 GiB/s` SSD). Setting **`mx.set_cache_limit(12 GiB)`**, switching to a **single reusable staging buffer**, flushing Attention→MoE boundaries, and using **`--resident-layers 0`** locked `active` flat at **`13.10–13.20 GiB`** (`L02–L30`) and pushed SSD throughput to **`13.19–13.97 GiB/s`** with **`wait = 0.02–0.03 s`**.
+- **MoE Chunk Double-Buffering (`+67%` single-layer speedup)**: Replacing lazy multi-head accumulation with `mx.async_eval` chunk double-buffering in `run_moe_mlp` cut `B=1` Layer 3–5 steady-state latency from `3.436 s` to **`2.057 s/layer`** (`[2.057, 2.334, 1.725] s`).
+- **Always-Dense Edge Layers (`0, 1, 38, 39`)**: Keeps multimodal edge layers 100% dense when `--sparse 0.30` is enabled on MoE layers `2..37`, avoiding high sparse error on Layer 39.
+- **Negative Result — Multi-Clip SSD Batching (`B=2/4`) Hurts on M5 Max**: Unlike RTX 5090 setups bottlenecked by slower SSDs (`3.5–11 GB/s`), M5 Max hides `89%–99%` of its `13+ GiB/s` NVMe reads behind GPU compute (`0.02–0.23 s/layer` exposed wait). While `forward_batch` passes hetero-length `B=2` parity (`cos = 0.999985`), `B=2` ran **`0.49×` slower** per clip (`4.223 s` vs `2.057 s/layer`, `47.43 GiB` peak) and `B=4` timed out under memory pressure. Keep **`--batch-size 1`** on M5 Max.
+
+### Quickstart — MAGI-2 482B (`run_magi2_482b.py`)
+```bash
+# 1. Download companions (~20.5 GiB: TurboVAED, Wan2.2_VAE, Qwen3.5-27B-OptiQ-4bit, optional DMD2 v3 LoRA)
+python scripts/fetch_482b_companions.py --conns 8 --include-lora
+
+# 2. Download, verify SHA-256 & convert all 41 NVFP4 shards to 16 KiB-aligned .mg2l (~254 GiB peak with --delete-raw)
+python scripts/fetch_and_convert_482b.py --shards 1,2,3,40,41,4-39 --conns 8 --delete-raw
+
+# 3. 6-step DMD2 v3 LoRA (~16.5 min on M5 Max 128 GB; auto-converts Qwen3.5-27B on first run if needed)
+python run_magi2_482b.py \
+  --prompt-file path/to/prompt.json \
+  --text-embeds outputs/portrait_text_embeds.safetensors \
+  --output outputs/portrait_482b_6step_dmd2.mp4 \
+  --save-latents outputs/portrait_482b_6step_dmd2_latents.safetensors \
+  --sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
+
+# 4. 8-step No-LoRA UniPC2 BH2 LogSNR (~19.3 min, cleanest texture & loudest -19.96 dB audio)
+python run_magi2_482b.py \
+  --text-embeds outputs/portrait_text_embeds.safetensors \
+  --output outputs/portrait_482b_8step_unipc2.mp4 \
+  --save-latents outputs/portrait_482b_8step_unipc2_latents.safetensors \
+  --no-lora --sampler unipc2 --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
+
+# Optional flags: --image first.png (I2V), --ref-images a.png b.png (R2V), --ref-audios v.wav,
+#                 --guide-audio beat.wav (lock audio latent at sigma=0), --lora-first-step 5, --variation 0.2
+```
+
+---
+
+## Previous Milestone (`v0.3.0`): MAGI-2 Preview (114B) Showdown vs. MiniMax H3
 
 We initially saw promising downscaled thumbnails from our `6.78 min` distilled `540p 5.0s` run (`scale=0.20`, 16 unguided steps). **Zooming in 2.2×–2.5× on moving focal ROIs (face/eyes/mouth across consecutive frames, hand-touching-sunflower motion, and knit/floral textures) and running the exact same 5-second sunlit flower-market spoken-dialogue prompt on MiniMax H3 (`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4) completely changed our engineering decision:**
 
@@ -274,7 +333,9 @@ python attn_lab/bench_sparse_attn.py
 
 ```text
 magi2-mlx/
-├── magi2_mlx/               # 40-layer DiT, NVFP4 MoE, mHC, Selected-KV SDPA, F_NOCACHE stfile, Qwen3.5 streaming TE, I2V, FlowUniPC + TaylorSeer/CFG-Cache, oMLX enhancer, bundled prompts/
+├── magi2_482b/              # v0.4.0 pure-MLX MAGI-2 482B NVFP4: layer.py (.mg2l), lora.py, model.py (streaming/UniPC2/R2V), text.py, ear_vae.py
+├── run_magi2_482b.py        # v0.4.0 end-to-end pure-MLX 482B CLI (T2V / I2V / R2V / guide-audio / variation)
+├── magi2_mlx/               # 40-layer Preview DiT, NVFP4 MoE, mHC, Selected-KV SDPA, F_NOCACHE stfile, Qwen3.5 streaming TE, I2V, FlowUniPC
 ├── magi2_vae_mlx/           # Pure-MLX TurboVAED, Wan2.2 I2V Encoder, Stable Audio Oobleck AudioVAE, 441/512 sinc & A/V stitch
 ├── magi2_accel_ext/         # Self-Block 3D sparse attention selector & LoRA runtime static-merge / hot-swap
 ├── magi2_refiner_mlx/       # 30-layer 1080p@25fps Refiner (Window-Local GQA, trilinear upsampler, 3-stage pipeline)

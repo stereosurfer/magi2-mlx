@@ -2,22 +2,78 @@
 
 # MAGI-2 MLX
 
-**專為 Apple Silicon（M5 Max 128 GB 等高記憶體 Mac）打造的 Sand.ai MAGI-2 Preview（114B 總參數 / 6B 活化參數）純 MLX 全常駐推論與研究套件：涵蓋 Kernel-Turbo、M5 NAX NVFP4 MoE、Self-Block 3D 稀疏注意力、零訓練 TaylorSeer／CFG-Cache 雙模態加速、離線串流 Qwen3.5 文字編碼器、I2V、1080p Refiner、LoRA 熱抽換與單卡 H100 蒸餾工具組。**
+**專為 Apple Silicon（M5 Max 128 GB 等高記憶體 Mac）打造的純 MLX（零 PyTorch）MAGI-2 全系列推論套件：支援旗艦版 Sand.ai MAGI-2 482B（`~27B` 活化 MoE、44.1 kHz 立體聲、零等待 `F_NOCACHE` NVFP4 串流）與 MAGI-2 Preview 114B（全常駐），涵蓋 Kernel-Turbo、M5 NAX NVFP4 MoE、Self-Block 3D 稀疏注意力、TaylorSeer／CFG-Cache、離線串流 Qwen3.5、I2V／R2V、1080p Refiner、LoRA 與單卡 H100 蒸餾工具組。**
 
-[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.32.5-000000?logo=apple)](https://github.com/ml-explore/mlx)
-[![Model](https://img.shields.io/badge/Model-MAGI--2--preview%20(114B%20MoE)-blue)](https://huggingface.co/sand-ai/MAGI-2-preview)
-[![Status](https://img.shields.io/badge/Status-研究里程碑完結%20(v0.3.0)-informational)](#專案狀態我們只做到這裡的真實理由與-minimax-h3-同題對打)
+[![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.33.0-000000?logo=apple)](https://github.com/ml-explore/mlx)
+[![Model](https://img.shields.io/badge/Model-MAGI--2%20482B%20%2B%20Preview%20114B-blue)](https://huggingface.co/sand-ai/MAGI-2)
+[![Status](https://img.shields.io/badge/Status-v0.4.0%20482B%20純MLX實機驗證通過-brightgreen)](#v040-新突破純-mlx-magi-2-482b-nvfp4-實機跑通-m5-max-128-gb)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
-[![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20Community-orange)](THIRD_PARTY_NOTICES.md)
+[![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20%2F%20EAR__VAE-orange)](THIRD_PARTY_NOTICES.md)
 
-> **專案狀態公告（`v0.3.0` — 研究里程碑完結，歡迎社群接手剩餘缺口）：**
-> 我們已經達成這趟研究的核心工程目標——在 Apple Silicon 純 MLX、零 PyTorch 推論依賴下全常駐跑通 Sand.ai 114B MoE **MAGI-2 Preview**，單次前向反超雲端 A100-40GB SSD 串流、在 A100-80GB 跑完 350 步雲端蒸餾，並在 M5 Max 實機跑通真 1-NFE 無 CFG 推理（`540p 5s` 降至 `6.78 分鐘`）。**然而，在對同一份 5 秒花市人像英語對白提示詞進行「2.2×–2.5× 重點區域追蹤放大圖」的嚴格同機盲測對打後（對決 Apple Silicon Metal4 上的 MiniMax H3 `pi-H3 1.5 4-step DWD`），我們決定只做到這裡、不再繼續投入算力重訓 `G2 v2` 或優化 Refiner。** 所有驗證程式碼、實測數據、蒸餾踩坑覆盤與局部放大對比圖皆如實公開如下——**非常鼓勵有興趣的朋友直接 fork 接手，去解我們標出來的剩餘幾個洞！**
+> **`v0.4.0` 最新進展（旗艦 482B 已在 M5 Max 128 GB 純 MLX 零 PyTorch 實機出片）：**
+> 隨 Sand.ai 開源 **MAGI-2 482B（`~27B` 活化 MoE）**，本倉庫新增獨立模組 **`magi2_482b/`** 與 `run_magi2_482b.py`，將 `mesmertech/MAGI-2-NVFP4` 全 41 片權重轉為 16 KiB 對齊 `.mg2l` 格式（硬碟佔 `254 GiB`）。於 **Apple M5 Max 128 GB** 實測，有上限 `F_NOCACHE` 串流可達 **`13.19–13.97 GiB/s`**、暴露等待僅 **`0.02–0.03 s`**（40 層 `active` 穩定釘在 `13.10–13.20 GiB`），完成 **540p 5s @12.5fps + 44.1 kHz 立體聲**僅需 **`16.45 分`**（6 步 DMD2 v3 LoRA）與 **`19.30 分`**（8 步無 LoRA `unipc2_bh2_logsnr`）——**比舊版 114B Preview 40 步更快、更自然、音訊音量高出 9–11 dB**。
 
-> **重要範圍與授權說明：** 本倉庫執行的是 **MAGI-2 Preview**（約 114B 總參數 / 約 6B 活化參數，2026 年 8 月開源、Apache-2.0），搭配 [`colinb83/MAGI-2-preview-NVFP4`](https://huggingface.co/colinb83/MAGI-2-preview-NVFP4) 量化專家權重；**不是**尚未開源權重的 480B 旗艦版。音訊解碼器採用 `stable-audio-open-1.0`（**Stability AI Community License**，詳見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)）。
+> **範圍與授權說明：** `magi2_482b/` 執行 **MAGI-2 482B**（`sand-ai/MAGI-2`／`mesmertech/MAGI-2-NVFP4`，MAGI Model Community License），搭配 `EAR_VAE` 44.1 kHz 立體聲與 `TurboVAED`／`Wan2.2_VAE`。既有 `magi2_mlx/` 持續支援 **MAGI-2 Preview 114B**（Apache-2.0），詳見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-## 專案狀態：我們只做到這裡的真實理由與 MiniMax H3 同題對打
+## `v0.4.0` 新突破：純 MLX MAGI-2 482B NVFP4 實機跑通 M5 Max 128 GB
+
+完全相同的陽光花市人像英語對白提示詞（`896×512`, `5.0 s`），同機 M5 Max 128 GB、零 PyTorch：
+
+<p align="center">
+  <img src="assets/compare_482b_vs_h3_vs_preview.jpg" width="960" alt="四方全幅與 2.2 倍放大對照：H3 pi-1.5 vs MAGI-2 114B Preview 40步 vs MAGI-2 482B 6步 DMD2 vs MAGI-2 482B 8步無 LoRA UniPC2" />
+</p>
+
+| **482B 6 步 DMD2 v3 LoRA（`16.45 分`, `36.99 GiB`）** | **482B 8 步無 LoRA `unipc2_bh2_logsnr`（`19.30 分`, `36.90 GiB`）** |
+| :---: | :---: |
+| <img src="assets/portrait_482b_6step_dmd2.gif" width="440" alt="MAGI-2 482B 6步 DMD2 v3 GIF" /> | <img src="assets/portrait_482b_8step_unipc2.gif" width="440" alt="MAGI-2 482B 8步無 LoRA UniPC2 GIF" /> |
+
+| 實測指標（同機 M5 Max 128 GB、`896×512` 5s 花市人像） | **MiniMax H3（`pi-H3 1.5` 4步）** | **MAGI-2 114B Preview (40步)** | **482B 6 步 DMD2 v3** | **482B 8 步 UniPC2 (無LoRA)** |
+| --- | ---: | ---: | ---: | ---: |
+| **總耗時（wall）** | **`62.05 s`** | `20.91 min` | **`16.45 min`** (`987.2 s`) | **`19.30 min`** (`1,158.0 s`) |
+| **單步耗時** | — | `31.36 s` | `145.5–180.8 s` | **`130.7–145.7 s`** |
+| **解析度／幀率／幀數** | `24 fps` (`124 f`) | `896×512 @ 12.5 fps` | `896×512 @ 12.5 fps` (`65 f`) | `896×512 @ 12.5 fps` (`65 f`) |
+| **累計 SSD 讀取／速度** | — | 常駐 | `1,502 GiB` @ `13.25 GiB/s` | **`2,003 GiB`** @ `13.19 GiB/s` |
+| **暴露 I/O 等待（`wait`）** | — | — | **`0.03 s`** | **`0.02 s`** |
+| **峰值 MLX 記憶體** | **`~8.6 GiB`** | `70.37 GiB` | **`36.99 GiB`** | **`36.90 GiB`** |
+| **音訊（取樣率／RMS／peak）** | `32 kHz` / `-17.87 dB` / `0.809` | `44.1 kHz` / `-31.0 dB` / `0.170` | `44.1 kHz` / `-21.95 dB` / `0.620` | **`44.1 kHz` / `-19.96 dB` / `0.717`** |
+
+### 關鍵工程突破與負面實測（不報喜不報憂）
+- **根治 `46 GiB` 壓縮記憶體／`5.8 GiB` swap 懸崖（`437 s/步` → `145 s/步`）**：串流 34 片不同 `6.955 GiB` MoE 權重若未限制 MLX Metal 快取上限，會使壓縮記憶體飆升至 `46 GiB`、`swap 5.8 GiB`、SSD 掉至 `5.39 GiB/s`。加上 **`mx.set_cache_limit(12 GiB)`**、改為**單份可重用 staging buffer**、Attention→MoE 邊界釋放與 **`--resident-layers 0`** 後，全程 `active` 穩定在 **`13.10–13.20 GiB`**，SSD 飆回 **`13.19–13.97 GiB/s`** 且 **`wait = 0.02–0.03 s`**。
+- **MoE chunk 雙緩衝（單層提速 `+67%`）**：將 `run_moe_mlp` 延遲累積改為 `mx.async_eval` 雙緩衝後，`B=1` 跨片穩態由 `3.436 s` 降至 **`2.057 s/層`**（`[2.057, 2.334, 1.725] s`）。
+- **邊緣 4 層（`0, 1, 38, 39`）強制 100% Dense**：避開 Layer 39 稀疏注意力誤差飆高問題，僅在 MoE 層 `2..37` 啟用 `--sparse 0.30`。
+- **負面結果：多片共用 SSD 批次（`B=2/4`）在 M5 Max 反而變慢**：不同於受限於慢 SSD（3.5–11 GB/s）的 RTX 5090，M5 Max `13+ GiB/s` SSD 讀取 89%–99% 已被藏在 GPU 計算後面（`wait = 0.02–0.23 s/層`）。雖然 `forward_batch` 異長 `B=2` 一致性通過（`cos = 0.999985`），但實測 `B=2` 反而只有 **`0.49×`**（每支 `4.223 s` vs `2.057 s/層`，峰值升至 `47.43 GiB`），`B=4` 觸發記憶體壓力逾時。M5 Max 實戰請維持 **`--batch-size 1`**。
+
+### 快速開始 — MAGI-2 482B（`run_magi2_482b.py`）
+```bash
+# 1. 下載配套權重（約 20.5 GiB：TurboVAED、Wan2.2_VAE、Qwen3.5-27B-OptiQ-4bit 與選配 DMD2 v3 LoRA）
+python scripts/fetch_482b_companions.py --conns 8 --include-lora
+
+# 2. 下載、驗 SHA-256 並轉檔全 41 片 NVFP4 為 16 KiB 對齊 .mg2l（加 --delete-raw 約佔 254 GiB）
+python scripts/fetch_and_convert_482b.py --shards 1,2,3,40,41,4-39 --conns 8 --delete-raw
+
+# 3. 6 步 DMD2 v3 LoRA（M5 Max 128 GB 實測約 16.5 分）
+python run_magi2_482b.py \
+  --prompt-file path/to/prompt.json \
+  --text-embeds outputs/portrait_text_embeds.safetensors \
+  --output outputs/portrait_482b_6step_dmd2.mp4 \
+  --save-latents outputs/portrait_482b_6step_dmd2_latents.safetensors \
+  --sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
+
+# 4. 8 步無 LoRA UniPC2 BH2 LogSNR（實測約 19.3 分，材質更乾淨、音訊 -19.96 dB 更響亮）
+python run_magi2_482b.py \
+  --text-embeds outputs/portrait_text_embeds.safetensors \
+  --output outputs/portrait_482b_8step_unipc2.mp4 \
+  --save-latents outputs/portrait_482b_8step_unipc2_latents.safetensors \
+  --no-lora --sampler unipc2 --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
+```
+
+---
+
+## 前期里程碑（`v0.3.0`）：MAGI-2 Preview 114B 與 MiniMax H3 對打
 
 我們一開始看 `6.78 分鐘` 蒸餾版（`scale=0.20`、16 步無 CFG）的 `540p` 整圖縮圖時曾以為非常驚豔。**但當我們放棄只看縮圖，改做「2.2×–2.5× 重點區域（連續 4 幀臉眼嘴、手部觸花動態、針織／花瓣高頻紋理）局部追蹤放大圖」，並拿完全相同的 5 秒花市人像英語對白題目在同台 M5 Max 上跑 MiniMax H3（`pi-H3 1.5 4-step DWD` on Apple Silicon Metal4）正面對打後，結果徹底改寫了我們的決策：**
 

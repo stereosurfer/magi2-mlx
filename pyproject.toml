@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-mlx"
-version = "0.3.0"
-description = "Full-resident Apple Silicon MLX inference, Kernel-Turbo, M5 NAX NVFP4 MoE, Self-Block 3D sparse attention, TaylorSeer/CFG-Cache, streaming Qwen3.5 text encoder, I2V, 1080p Refiner, LoRA, and H100 distillation kit for MAGI-2 Preview."
+version = "0.4.0"
+description = "Pure-MLX (zero PyTorch) Apple Silicon inference for MAGI-2 482B NVFP4 (zero-wait F_NOCACHE streaming, 6-step DMD2, 8-step No-LoRA UniPC2, EAR_VAE, T2V/I2V/R2V) and MAGI-2 Preview 114B."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
@@ -48,7 +48,7 @@ Homepage = "https://github.com/stereosurfer/magi2-mlx"
 Repository = "https://github.com/stereosurfer/magi2-mlx"
 
 [tool.setuptools.packages.find]
-include = ["magi2_mlx*", "magi2_vae_mlx*", "magi2_accel_ext*", "magi2_refiner_mlx*", "magi2_distill*"]
+include = ["magi2_482b*", "magi2_mlx*", "magi2_vae_mlx*", "magi2_accel_ext*", "magi2_refiner_mlx*", "magi2_distill*"]
 
 [tool.setuptools.package-data]
 magi2_mlx = ["prompts/*.md"]

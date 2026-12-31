@@ -11,12 +11,18 @@ upstream_ref/
 *.pth
 *.pt
 *.bin
+*.mg2l
+*.mg2l.tmp
+*.aria2
 *.mp4
 *.wav
 *.npz
 *.tar
 *.tar.gz
 *.zip
+weights_482b*/
+weights_companions/
+outputs_stage*/
 
 # Python & test caches
 __pycache__/

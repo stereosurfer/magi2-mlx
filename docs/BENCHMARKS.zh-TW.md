@@ -153,3 +153,43 @@
 9. **消滅 `+13 GiB` LoRA 合併記憶體尖峰與補齊真 1-NFE 無 CFG 推理（`v0.3.0`）**：40 層全模型掛載 LoRA 時若採 `retain_base_snapshot=True`，會複製全部 `344` 個 GroupedLinear BF16 基準快照（`~13 GiB`）且延遲至迴圈結束才一次 `mx.eval`，直接觸發 macOS 記憶體看門狗（`avail 20.6 -> 12.83 GiB`）。在 `run_magi2_local_mvp.py` 改用 `retain_base_snapshot=False` 逐張量原地串流合併並週期性 `mx.clear_cache()` 後，達成 **`0.0` 位元等價**且**零額外記憶體開銷**（`69.01–70.37 GiB`、`0.0 MB` swap）；同時在 `magi2_mlx/solver.py` 補齊 `"unguided"` 模式，使 `CFG=1.0` 真正只跑 **1 NFE/步**。
 10. **活逮 `G2 v1` 過飽和元兇：DMD2 塌縮分母（`magi2_distill/objectives.py`）**：16 組本機隔離實驗證明 `NativeOnly`（`scale=0.0, native=1.0`）完全乾淨（`clip = 3.31%`），反倒是完全同長的 `2.0 s` `scale=1.0` 過飽和與爆音更嚴重（`clip = 17.09%`、`lat_a = +74.79%`、`wav = +490.99%`）。問題根源是 DMD2 梯度除以 `norm_v = mean(|x0_gen - x0_real|)` 在學生收斂時分母塌縮造成梯度過度放大，再疊加未做 rescale 的 `audio_cfg = 7.0` 與 0-token `empty_ctx`；而單步 `sigma=0.5` 驗證（`0.5072`）完全沒測出這個多步失真。
 11. **AudioVAE 隨機重加噪敏感性與「局部放大驗收」紀律**：8 步 `CM-ReNoise`（`35.82 s`、`11.8×`）能消掉 `f030` 視訊過飽和（`clip = 4.91%`），但隨機重加噪會破壞 AudioVAE 相位使音訊跌成 `-97.54%` 靜音；改採「視訊 `CM-ReNoise 8s` ＋ 音訊確定性 `Euler 8s`」即可將音訊救回 `-28.51%`。最後，從「只看縮圖」改為「`2.2×–2.5×` 重點區域追蹤放大＋實聽頻譜」立刻抓出縮圖掩蓋的額頭斑點、項鍊消失與定格嘴型，確認這應成為一切影片模型驗收的鐵律。
+
+---
+
+## 8. `v0.4.0`：MAGI-2 482B NVFP4 純 MLX 實測基準與除錯覆盤（`MLX 0.33.0`，2026-12-30 → 2026-12-31）
+
+- **模型**：`sand-ai/MAGI-2`（482B 總參數 / `~27B` 活化，40 層：4 層多模態 Dense `[0,1,38,39]` + 36 層 MoE `[2..37]`，44.1 kHz 立體聲 `EAR_VAE`），由 41 片 `mesmertech/MAGI-2-NVFP4` 轉檔為 `254 GiB` 16 KiB 對齊 `.mg2l`。
+- **配套驗證（`verify_companions_and_skeleton.py`，零 PyTorch）**：
+  - `EAR_VAE` FP32 解碼一致性：`cos = 0.9999991`、`rel_l2 = 0.002677`、`73.83 ms`（5s 立體聲、`1.977 GiB`）；BF16 `62.62 ms`（`0.989 GiB`、`cos = 0.9999721`）；FP32 編碼 `cos = 1.0`。
+  - 真實 Layer 2 NVFP4 對照 PyTorch CPU：`cos = 0.999959`（`rel_l2 = 0.009098`）。
+  - DMD2 v3 6 步 LoRA（144 個 adapter、層 `2..37`、無 routed expert）免反量化旁路對照 FP32 合併：`qkv cos = 0.999999`，其餘三組皆 `0.999998`。
+  - `Qwen3.5-27B-OptiQ-4bit` 62 層串流（含預加 `+1.0` RMSNorm 修正）：轉檔 `8.0 s`，1,260 token 花市 prompt 編碼 `4.63 s`（`rms = 4.0307`）。
+  - `TurboVAED` `80/80` `strict=True`（`missing=0, unexpected=0`），`Wan2.2Encoder` `strict=True`。
+
+### A. 瓶頸排除：無上限 Metal 快取（`46 GiB` 壓縮／`5.8 GiB` swap）vs `12 GiB` 上限
+| 設定（`540p 5s @12.5fps`, `S=30,148`, MoE `Sparse30`／邊緣 Dense） | 單步耗時 | SSD 讀取速度 | 暴露 `wait` | 記憶體／Swap |
+| --- | ---: | ---: | ---: | --- |
+| 無上限快取 + 雙 staging buffer + `resident=2`（step 2 後中止） | `368.8–437.2 s` | `5.25–5.39 GiB/s` | `0.0 s`（GPU 遭拖慢） | `46.0 GiB` 壓縮、**`5.8 GiB` swap** |
+| **`mx.set_cache_limit(12 GiB)` + 單 staging buffer + `resident=0`（6 步 DMD2）** | **`145.5–180.8 s`** | **`13.25 GiB/s`** | **`0.03 s` 總計** | `active = 13.20 GiB` 持平、`peak = 36.99 GiB` |
+| **`mx.set_cache_limit(12 GiB)` + 單 staging buffer + `resident=0`（8 步無 LoRA UniPC2）** | **`130.7–145.7 s`** | **`13.19–13.97 GiB/s`** | **`0.02 s` 總計** | `active = 13.10 GiB` 持平、`peak = 36.90 GiB` |
+
+### B. 多片共用 SSD 批次（`B=1` vs `B=2` vs `B=4`）— M5 Max 負面實測（NO-GO）
+- **異長一致性（`S=256` & `S=272`，真實 5 片骨架）**：PASS（LoRA `B=1 vs B=2 cos = 0.9999850 / 0.9999857`、無 LoRA `0.9999852`）。
+- **真實 4 片冷串流 Ping-Pong（`layer_02..05`, `540p 5s`, `S=29,184`, `mx.async_eval` 雙緩衝）**：
+
+| 批次 | 預熱 (`L02`) | 穩態 `L03/L04/L05` (s) | 中位數 (s/層) | 每支攤提 (s/層) | 相對 `B=1` | 平均 I/O 等待 | 峰值 MLX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`B=1`** | `3.563 s` | `2.057 / 2.334 / 1.725` | **`2.057 s`** | **`2.057 s`** | **`1.00×`** | `0.229 s` | `36.42 GiB` |
+| `B=2` | `21.599 s` | `10.634 / 8.447 / 5.487` | `8.447 s` | `4.223 s` | **`0.49×`** *(NO-GO)* | `0.246 s` | `47.43 GiB` |
+| `B=4` | — | 中止（`>120 s` 逾時） | — | — | — | — | 記憶體壓力 |
+
+**結論**：RTX 5090 多卡／單卡常受限於較慢 SSD（3.5–11 GB/s），故批次能攤提讀碟；M5 Max `13+ GiB/s` SSD 讀取幾乎完全藏在 GPU 計算後面。後續 M5 Max 加速應聚焦 **GPU 算力**（Audio-Guarded First-Block Cache、兩階段 Small Steps、1-step Refiner），而非多片批次。
+
+### C. 四方同 Prompt 完整對照（`896×512` 5s 花市人像）
+| 指標 | **H3 `pi-H3 1.5` (4步)** | **MAGI-2 114B Preview (40步)** | **482B 6 步 DMD2 v3** | **482B 8 步 UniPC2 (無LoRA)** |
+| --- | ---: | ---: | ---: | ---: |
+| 總耗時（wall） | **`62.05 s`** | `20.91 min` | **`16.45 min`** (`987.2 s`) | **`19.30 min`** (`1,158.0 s`) |
+| 解碼（`TurboVAED` / `EAR_VAE`） | — | `6.21 s` / `2.52 s` | `14.55 s` / `0.679 s` | `14.44 s` / `0.688 s` |
+| 累計 SSD 讀取／速度 | — | 常駐 | `1,502 GiB` @ `13.25 GiB/s` | `2,003 GiB` @ `13.19 GiB/s` |
+| 峰值 MLX 記憶體 | **`~8.6 GiB`** | `70.37 GiB` | **`36.99 GiB`** | **`36.90 GiB`** |
+| 音訊（`RMS` / `peak` / `0–4 kHz`） | `32 kHz` `-17.87 dB` / `0.809` / `99.11%` | `44.1 kHz` `-31.0 dB` / `0.170` / `98.89%` | `44.1 kHz` `-21.95 dB` / `0.620` / `99.69%` | **`44.1 kHz` `-19.96 dB` / `0.717` / `99.76%`** |

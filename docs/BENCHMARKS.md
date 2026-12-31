@@ -153,3 +153,43 @@ Because MAGI-2 Preview carries a **`66.9 GiB` NVFP4 114B MoE weight footprint**,
 9. **Eliminating `+13 GiB` LoRA Merge RAM Spikes & Enabling True 1-NFE Unguided Inference (`v0.3.0`)**: Loading a 40-layer adapter with `retain_base_snapshot=True` kept BF16 backups of all `344` GroupedLinear matrices (`~13 GiB`) and deferred `mx.eval` across all deltas simultaneously, tripping the macOS memory watchdog (`avail 20.6 -> 12.83 GiB`). Switching `run_magi2_local_mvp.py` to `retain_base_snapshot=False` (tensor-by-tensor in-place streaming merge with periodic `mx.clear_cache()`) achieved **`0.0` bit-exact parity** with **zero extra RAM** (`69.01–70.37 GiB`, `0.0 MB` swap). Pairing this with an explicit `"unguided"` step mode in `magi2_mlx/solver.py` cut CFG=1.0 inference from 2 NFEs/step to true **1 NFE/step**.
 10. **DMD2 Collapsing-Denominator Over-Saturation Root Cause (`magi2_distill/objectives.py`)**: Our 16-case G3 isolation proved `NativeOnly` (`scale=0.0, native=1.0`) is clean (`clip = 3.31%`) while in-distribution `2.0 s` `scale=1.0` is even more deep-fried (`clip = 17.09%`, `lat_a = +74.79%`, `wav = +490.99%`). Dividing DMD2 gradients by `norm_v = mean(|x0_gen - x0_real|)` causes denominator collapse as the student approaches the teacher, compounded by unrescaled `audio_cfg = 7.0` and zero-token `empty_ctx`. Single-step `sigma=0.5` validation loss (`0.5072`) completely missed this multi-step instability.
 11. **AudioVAE Stochastic Re-Noising Sensitivity & Zoomed-ROI QA Discipline**: Full `CM-ReNoise` 8-step sampling (`35.82 s`, `11.8×` faster) cleared video over-saturation on `f030` (`clip = 4.91%`) but destroyed AudioVAE phase coherence (`-97.54%` silence); decoupling video `CM-ReNoise 8s` + audio deterministic `Euler 8s` rescued WAV RMS back to `-28.51%`. Finally, comparing downscaled thumbnails against `2.2×–2.5×` zoomed focal-ROI plates exposed forehead speckles, vanished jewelry, and frozen lip-sync/hands that thumbnails hid—establishing zoomed ROI + WAV listening/FFT as a non-negotiable QA standard for video models.
+
+---
+
+## 8. `v0.4.0`: MAGI-2 482B NVFP4 Pure-MLX Benchmarks & Engineering Post-Mortem (`MLX 0.33.0`, 2026-12-30 → 2026-12-31)
+
+- **Model**: `sand-ai/MAGI-2` (482B total / ~27B active, 40 layers: 4 multimodal dense `[0,1,38,39]` + 36 MoE `[2..37]`, 44.1 kHz stereo `EAR_VAE`), converted from 41 `mesmertech/MAGI-2-NVFP4` shards into `254 GiB` of 16 KiB-aligned `.mg2l` files.
+- **Companion Verification (`verify_companions_and_skeleton.py`, zero PyTorch)**:
+  - `EAR_VAE` FP32 decode parity: `cos = 0.9999991`, `rel_l2 = 0.002677`, `73.83 ms` (5s stereo, `1.977 GiB`); BF16 `62.62 ms` (`0.989 GiB`, `cos = 0.9999721`); encode FP32 `cos = 1.0`.
+  - Layer 2 real NVFP4 vs PyTorch CPU reference: `cos = 0.999959` (`rel_l2 = 0.009098`).
+  - DMD2 v3 6-step LoRA (`144` adapters, layers `2..37`, zero routed experts) runtime zero-dequant bypass vs FP32 merged: `qkv cos = 0.999999`, `proj/shared_gu/shared_down cos = 0.999998`.
+  - `Qwen3.5-27B-OptiQ-4bit` 62L streaming (with pre-added `+1.0` RMSNorm fix): `8.0 s` convert, `4.63 s` full 1,260-token flower-market prompt (`rms = 4.0307`).
+  - `TurboVAED` `80/80` `strict=True` (`missing=0, unexpected=0`), `Wan2.2Encoder` `strict=True`.
+
+### A. Bottleneck Fix: Unbounded Metal Cache (`46 GiB` Compressor / `5.8 GiB` Swap) vs. `12 GiB` Cache Cap
+| Run Configuration (`540p 5s @12.5fps`, `S=30,148`, `Sparse30` MoE / Dense edges) | Step Time | SSD Read Speed | Exposed `wait` | System Memory / Swap |
+| --- | ---: | ---: | ---: | --- |
+| Uncapped Metal cache + 2 staging bufs + `resident=2` (killed after step 2) | `368.8–437.2 s` | `5.25–5.39 GiB/s` | `0.0 s` (GPU throttled) | `46.0 GiB` compressed, **`5.8 GiB` swap** |
+| **`mx.set_cache_limit(12 GiB)` + 1 staging buf + `resident=0` (6-step DMD2)** | **`145.5–180.8 s`** | **`13.25 GiB/s`** | **`0.03 s` total** | `active = 13.20 GiB` flat, `peak = 36.99 GiB` |
+| **`mx.set_cache_limit(12 GiB)` + 1 staging buf + `resident=0` (8-step No-LoRA UniPC2)** | **`130.7–145.7 s`** | **`13.19–13.97 GiB/s`** | **`0.02 s` total** | `active = 13.10 GiB` flat, `peak = 36.90 GiB` |
+
+### B. Multi-Clip Shared-SSD Batching (`B=1` vs `B=2` vs `B=4`) — Honest M5 Max NO-GO
+- **Hetero-length parity (`S=256` & `S=272`, 5-shard real skeleton)**: PASS (`lora B=1 vs B=2 cos = 0.9999850 / 0.9999857`, `no-LoRA cos = 0.9999852`).
+- **Real 4-shard cold-streamed Ping-Pong (`layer_02..05`, `540p 5s`, `S=29,184`, `mx.async_eval` chunk double-buffering)**:
+
+| Batch Size | Warmup (`L02`) | Steady `L03/L04/L05` (s) | Median (s/layer) | Per-Clip (s/layer) | Speedup vs `B=1` | Avg I/O Wait | Peak MLX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`B=1`** | `3.563 s` | `2.057 / 2.334 / 1.725` | **`2.057 s`** | **`2.057 s`** | **`1.00×`** | `0.229 s` | `36.42 GiB` |
+| `B=2` | `21.599 s` | `10.634 / 8.447 / 5.487` | `8.447 s` | `4.223 s` | **`0.49×`** *(NO-GO)* | `0.246 s` | `47.43 GiB` |
+| `B=4` | — | Cancelled (`>120 s` hang) | — | — | — | — | Memory pressure |
+
+**Takeaway**: Unlike RTX 5090 rigs bottlenecked by slow SSDs (`3.5–11 GB/s`), M5 Max hides nearly 100% of its `13+ GiB/s` NVMe reads behind GPU compute. Future speedups on M5 Max should target **GPU compute** (Audio-Guarded First-Block Cache, 2-stage Small Steps latent upscaling, or 1-step Refiner) rather than multi-clip batching.
+
+### C. Full 4-Way Same-Prompt Showdown (`896×512` 5s Flower-Market Portrait)
+| Metric | **H3 `pi-H3 1.5` (4s)** | **MAGI-2 114B Preview (40s)** | **482B 6-step DMD2 v3** | **482B 8-step UniPC2 (No-LoRA)** |
+| --- | ---: | ---: | ---: | ---: |
+| Wall Time | **`62.05 s`** | `20.91 min` | **`16.45 min`** (`987.2 s`) | **`19.30 min`** (`1,158.0 s`) |
+| Decode (`TurboVAED` / `EAR_VAE`) | — | `6.21 s` / `2.52 s` | `14.55 s` / `0.679 s` | `14.44 s` / `0.688 s` |
+| SSD Streamed / Throughput | — | Resident | `1,502 GiB` @ `13.25 GiB/s` | `2,003 GiB` @ `13.19 GiB/s` |
+| Peak MLX Memory | **`~8.6 GiB`** | `70.37 GiB` | **`36.99 GiB`** | **`36.90 GiB`** |
+| Audio (`RMS` / `peak` / `0–4 kHz`) | `32 kHz` `-17.87 dB` / `0.809` / `99.11%` | `44.1 kHz` `-31.0 dB` / `0.170` / `98.89%` | `44.1 kHz` `-21.95 dB` / `0.620` / `99.69%` | **`44.1 kHz` `-19.96 dB` / `0.717` / `99.76%`** |
