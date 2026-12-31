@@ -6,18 +6,54 @@
 
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.33.0-000000?logo=apple)](https://github.com/ml-explore/mlx)
 [![Model](https://img.shields.io/badge/Model-MAGI--2%20482B%20%2B%20Preview%20114B-blue)](https://huggingface.co/sand-ai/MAGI-2)
-[![Status](https://img.shields.io/badge/Status-v0.4.0%20482B%20Pure--MLX%20Verified-brightgreen)](#new-in-v040-pure-mlx-magi-2-482b-nvfp4-on-apple-m5-max-128-gb)
+[![Status](https://img.shields.io/badge/Status-v0.5.0%20Pure--MLX%20Quality%20%26%20mHC%20Release-brightgreen)](#new-in-v050-full-wan22_vae-169-seam-fix-fused-metal-mhc--bt709)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
 [![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20%2F%20EAR__VAE-orange)](THIRD_PARTY_NOTICES.md)
 
-> **What's New (`v0.4.0` — 482B Flagship Running 100% Pure MLX on M5 Max 128 GB):**
-> Following Sand.ai's open-weights release of **MAGI-2 (482B / ~27B active MoE)**, we added the self-contained **`magi2_482b/`** package and `run_magi2_482b.py` CLI using `mesmertech/MAGI-2-NVFP4` converted to 16 KiB-aligned `.mg2l` shards (`254 GiB` on disk). On **Apple M5 Max 128 GB**, our bounded-RAM `F_NOCACHE` streamer sustains **`13.19–13.97 GiB/s`** with **`wait = 0.02–0.03 s`** (`active = 13.10–13.20 GiB` flat across all 40 layers!), finishing **540p 5s @12.5fps + 44.1 kHz stereo audio** in **`16.45 min`** (6-step DMD2 v3 LoRA) and **`19.30 min`** (8-step No-LoRA `unipc2_bh2_logsnr`) — **faster, cleaner, more photorealistic, and +9 to +11 dB louder than 114B Preview 40-step**.
+> **What's New (`v0.5.0` — Full `Wan2.2_VAE`, 16:9 Seam Fix, Fused Metal mHC, `BT.709 colr` & Decoupled Audio):**
+> This release upgrades **MAGI-2 482B** pure-MLX quality, correctness, and mHC kernel speed on Apple Silicon:
+> - **Pure-MLX full `Wan2.2_VAE` decoder (`110/110 strict=True`, default `--vae-decoder wan22`)**: **`1.854×` sharper faces** and **`1.447×` full-frame sharpness** vs `TurboVAED` for only `+27.9 s` decode overhead (`40.27 s` vs `12.40 s`).
+> - **Frame-aligned, self-block-pinned `Sparse30` (`gqa_block_sparse_sdpa`) + I2V `pin_first_frame=True`**: Cures the 16:9 ~3 s horizontal towel-rim seam tear caused by unaligned `q_tile=4096` slicing mid-row across `(1,4,4)` blocks (`w_disc` cliff `0.7076 → 0.4470`).
+> - **Fused Metal mHC (`--fast-mhc`) + `fp32` scatter-add MoE**: `mhc_post_metal` **`9.25×`**, `mhc_mix4_metal` **`6.59×`** (bit-exact), `sinkhorn20_compiled` (`1.11–1.17 ms`), `mhc_pre_metal` up to **`4.44×`** (`bf16` chunk `2048`), replacing 64 `argsort`s/layer with `fp32` scatter-add (projected `~13.6 min` for 6-step 540p with full `Wan2.2_VAE` vs `16.45 min` `TurboVAED` in `v0.4.0`).
+> - **Playback & Audio fixes**: Proper **`BT.709 tv` + `colr nclx`** MP4 tagging (fixes VLC/player red tint) and decoupled **`--audio-sampler euler`** (eliminates 8-step `UniPC2` double-voice overshoot).
+> - **Release video previews**: The `v0.5.0` Release page attaches `magi2_482b_closeup_540p_5s.mp4` (`12m47s`, `896×512 @ 12.5 fps`, `BT.709`) and `magi2_482b_flower_market_1080p_25fps.mp4` (`1920×1088 @ 25 fps`), both rendered with our **internal StereoSurfer acceleration branch (not yet open-sourced)** — see notes below. No public technical Gist accompanies `v0.5.0`.
 
-> **Scope & license note:** `magi2_482b/` runs **MAGI-2 482B** (`sand-ai/MAGI-2` via `mesmertech/MAGI-2-NVFP4`, MAGI Model Community License) with `EAR_VAE` 44.1 kHz stereo audio and `TurboVAED` / `Wan2.2_VAE`. The original `magi2_mlx/` package continues to run **MAGI-2 Preview (114B)** (Apache-2.0). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+> **Scope & license note:** `magi2_482b/` runs **MAGI-2 482B** (`sand-ai/MAGI-2` via `mesmertech/MAGI-2-NVFP4`, MAGI Model Community License) with `EAR_VAE` 44.1 kHz stereo audio and `Wan2.2_VAE` / `TurboVAED`. The original `magi2_mlx/` package continues to run **MAGI-2 Preview (114B)** (Apache-2.0). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ---
 
-## New in `v0.4.0`: Pure-MLX MAGI-2 482B NVFP4 on Apple M5 Max 128 GB
+## New in `v0.5.0`: Full `Wan2.2_VAE`, 16:9 Seam Fix, Fused Metal mHC & `BT.709`
+
+### 1. Pure-MLX Full `Wan2.2_VAE` vs `TurboVAED` (`1.854×` Sharper Faces, Identical Latent)
+<p align="center">
+  <img src="assets/vae_ab_turbo_vs_wan22.jpg" width="960" alt="Side-by-side comparison of TurboVAED vs full pure-MLX Wan2.2_VAE decoding the exact same MAGI-2 482B latent" />
+</p>
+
+### 2. Fixing the 16:9 ~3s Top-Left Seam Tear (`f35–f37`, `y ≈ 64`)
+On `896×512` (`1,792` tokens/latent frame), unaligned `q_tile = 4096` cut across frame 9 row `h=4` at `4 × 4096 = 16,384 = 9 × 1,792 + 256`, orphaning 32 tokens (`w=0..31`) in the tail of the previous tile so they missed their own spatial block. Whole-frame aligned tiles (`_aligned_q_ranges`) + guaranteed self-block pinning (`_pin_self_scores`) eliminate both the visible `t=9, h=4, w=32` tear and a hidden `t=6, h=27, w=24` seam (`3 × 4096 = 12,288`):
+
+<p align="center">
+  <img src="assets/closeup_tear_fix_compare.jpg" width="960" alt="1:1 top-left crop before and after frame-aligned self-block-pinned sparse attention across f35 to f38" />
+</p>
+
+### 3. 16:9 Large-Face Close-Up Showdown vs MiniMax H3 (`seed = 2027`, `BT.709 tv`)
+<p align="center">
+  <img src="assets/closeup_3way_magi2_vs_h3.jpg" width="960" alt="3-face close-up comparison across Reference, MAGI-2 482B 540p, MiniMax H3 512p, and MiniMax H3 768p at 0.00s, 2.88s, and 4.80s" />
+</p>
+
+| Metric (`896×512` unified grid unless noted, 5 s) | **MAGI-2 482B `540p`*** | **MiniMax H3 `512p`** | **MiniMax H3 `768p`** |
+| --- | ---: | ---: | ---: |
+| **Wall Time / FPS** | `12m47s` (`766.5 s`) / `12.5 fps` (`65 f`) | **`2m10s` (`130 s`)** / **`24 fps`** (`124 f`) | `5m38s` (`338 s`) / **`24 fps`** (`124 f`) |
+| **`f0` Full / 3-Face PSNR vs Ref** | **`32.86 / 31.08 dB`** | `28.19 / 27.03 dB` | `30.25 / 29.13 dB` |
+| **Color Bias `R−B` (`f0` / mid)** | **`−0.01 / +0.98`** | `+1.89 / +2.26` | `+1.24 / +2.58` |
+| **Dynamic `t1+` 3-Face Sharpness (Lap)** | **`775.7`** (`2.60×` / `1.89×`) | `298.5` | `409.7` (native `173.0`) |
+| **`d2` Flicker / `clip%` / Audio RMS** | `6.994` / `0.444%` / `-44.07 dB` | **`5.449`** / **`0.278%`** / `-48.02 dB` | `5.948` / `0.336%` / `-54.61 dB` |
+
+> *`*` The `MAGI-2 482B 540p` close-up MP4 (`12m47s`) and the `1080p@25fps` flower-market MP4 attached to Release `v0.5.0` were generated using our **internal StereoSurfer acceleration branch (not yet open-sourced)**. The public `v0.5.0` codebase ships the exact full `Wan2.2_VAE`, frame-aligned self-block-pinned `Sparse30`, fused Metal mHC (`--fast-mhc`), `BT.709 colr`, and decoupled `--audio-sampler` fixes.*
+
+---
+
+## Previous Release (`v0.4.0`): Pure-MLX MAGI-2 482B NVFP4 on Apple M5 Max 128 GB
 
 Exact same sunlit flower-market spoken-dialogue prompt (`896×512`, `5.0 s`), same M5 Max 128 GB, zero PyTorch:
 
@@ -53,21 +89,23 @@ python scripts/fetch_482b_companions.py --conns 8 --include-lora
 # 2. Download, verify SHA-256 & convert all 41 NVFP4 shards to 16 KiB-aligned .mg2l (~254 GiB peak with --delete-raw)
 python scripts/fetch_and_convert_482b.py --shards 1,2,3,40,41,4-39 --conns 8 --delete-raw
 
-# 3. 6-step DMD2 v3 LoRA (~16.5 min on M5 Max 128 GB; auto-converts Qwen3.5-27B on first run if needed)
+# 3. 6-step DMD2 v3 LoRA (full Wan2.2_VAE + fused Metal mHC + BT.709 colr; ~13.6 min projected on M5 Max 128 GB)
 python run_magi2_482b.py \
   --prompt-file path/to/prompt.json \
   --text-embeds outputs/portrait_text_embeds.safetensors \
   --output outputs/portrait_482b_6step_dmd2.mp4 \
   --save-latents outputs/portrait_482b_6step_dmd2_latents.safetensors \
-  --sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --sampler euler --audio-sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --vae-decoder wan22 --fast-mhc --mhc-proj-dtype bf16 \
   --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
 
-# 4. 8-step No-LoRA UniPC2 BH2 LogSNR (~19.3 min, cleanest texture & loudest -19.96 dB audio)
+# 4. 8-step No-LoRA UniPC2 video + decoupled Euler audio (cleanest texture, avoids 2nd-order audio overshoot)
 python run_magi2_482b.py \
   --text-embeds outputs/portrait_text_embeds.safetensors \
   --output outputs/portrait_482b_8step_unipc2.mp4 \
   --save-latents outputs/portrait_482b_8step_unipc2_latents.safetensors \
-  --no-lora --sampler unipc2 --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --no-lora --sampler unipc2 --audio-sampler euler --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --vae-decoder wan22 --fast-mhc --mhc-proj-dtype fp32 \
   --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
 
 # Optional flags: --image first.png (I2V), --ref-images a.png b.png (R2V), --ref-audios v.wav,

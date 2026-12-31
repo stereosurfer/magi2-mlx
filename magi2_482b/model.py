@@ -43,6 +43,7 @@ from .layer import (
     swiglu7_chunk_scaled_mlx,
 )
 from .lora import LoRAAdapter, Magi2LoRABundle, load_magi2_lora
+from .mhc_metal import mhc_post_metal, mhc_pre_metal
 
 MM_LAYERS = frozenset({0, 1, 38, 39})
 MOE_LAYERS = tuple(range(2, 38))
@@ -140,6 +141,40 @@ def _choose_block_grid(lat_shape: tuple[int, int, int]) -> tuple[int, int, int]:
     return bt, bh, bw
 
 
+def _aligned_q_ranges(
+    n_vid: int,
+    seq_len: int,
+    frame_toks: int,
+    qt: int,
+    *,
+    pin_first_frame: bool,
+    bt: int = 1,
+    nh_nw: int = 0,
+    nt: int = 1,
+    keep_frac: float = 1.0,
+) -> list[tuple[int, int, int, int]]:
+    q_step = max(1, int(qt))
+    v_start = frame_toks if (pin_first_frame and n_vid > frame_toks) else 0
+    out: list[tuple[int, int, int, int]] = [(0, v_start, 0, 0)] if v_start > 0 else []
+    t_unit = max(1, int(bt)) * frame_toks
+    u = max(1, q_step // t_unit)
+    if nh_nw > 0 and keep_frac < 0.99:
+        u = min(u, max(1, int(keep_frac * nt * 0.75)))
+    v_step = u * t_unit
+    for st in range(v_start, n_vid, v_step):
+        en = min(st + v_step, n_vid)
+        out.append((st, en, ((st - v_start) // t_unit) * nh_nw, ((en - v_start + t_unit - 1) // t_unit) * nh_nw))
+    out.extend((st, min(st + q_step, seq_len), 0, 0) for st in range(n_vid, seq_len, q_step))
+    return out
+
+
+def _pin_self_scores(t_scores: mx.array, sb0: int, sb1: int, n_blk: int) -> mx.array:
+    if sb1 <= sb0:
+        return t_scores
+    ar = mx.arange(n_blk, dtype=mx.int32)[None, :]
+    return mx.where((ar >= sb0) & (ar < sb1), mx.array(1e9, dtype=mx.float32), t_scores.astype(mx.float32))
+
+
 def gqa_block_sparse_sdpa(
     q: mx.array,
     k: mx.array,
@@ -150,10 +185,12 @@ def gqa_block_sparse_sdpa(
     n_vid: int,
     lat_shape: tuple[int, int, int],
     keep_frac: float = 0.30,
-    q_tile: int = 2048,
+    q_tile: int = 4096,
     q_sub_blk: int = 128,
+    pin_first_frame: bool = False,
+    pin_self_blocks: bool = True,
 ) -> mx.array:
-    """Video-block-sparse GQA SDPA keeping 100% of audio/text/ref tokens dense."""
+    """Video-block-sparse GQA SDPA with frame-aligned tiles, self-block pinning & dense audio/text/I2V f0."""
     _, Hq, S, D = q.shape
     Hkv = k.shape[1]
     rep = Hq // Hkv
@@ -161,21 +198,35 @@ def gqa_block_sparse_sdpa(
     if n_vid != lt * lh * lw or n_vid < 1024 or keep_frac >= 0.99:
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, sinks=sinks)
 
-    bt, bh, bw = _choose_block_grid(lat_shape)
-    nt, nh, nw = lt // bt, lh // bh, lw // bw
+    v_start = 0
+    eff_lt = lt
+    k_f0: mx.array | None = None
+    v_f0: mx.array | None = None
+    if pin_first_frame and lt > 1:
+        n_f0 = lh * lw
+        if n_vid - n_f0 < 1024:
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, sinks=sinks)
+        k_f0 = k[:, :, :n_f0, :]
+        v_f0 = v[:, :, :n_f0, :]
+        v_start = n_f0
+        eff_lt = lt - 1
+
+    eff_shape = (eff_lt, lh, lw)
+    bt, bh, bw = _choose_block_grid(eff_shape)
+    nt, nh, nw = eff_lt // bt, lh // bh, lw // bw
     n_blk, blk_sz = nt * nh * nw, bt * bh * bw
     k_sel = max(1, min(n_blk, int(round(keep_frac * n_blk))))
     if k_sel >= n_blk:
         return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, sinks=sinks)
 
     k_blk = (
-        k[0, :, :n_vid, :]
+        k[0, :, v_start:n_vid, :]
         .reshape(Hkv, nt, bt, nh, bh, nw, bw, D)
         .transpose(0, 1, 3, 5, 2, 4, 6, 7)
         .reshape(Hkv, n_blk, blk_sz, D)
     )
     v_blk = (
-        v[0, :, :n_vid, :]
+        v[0, :, v_start:n_vid, :]
         .reshape(Hkv, nt, bt, nh, bh, nw, bw, D)
         .transpose(0, 1, 3, 5, 2, 4, 6, 7)
         .reshape(Hkv, n_blk, blk_sz, D)
@@ -190,20 +241,32 @@ def gqa_block_sparse_sdpa(
     q_sub = mx.mean(q0.reshape(Hkv, rep, n_sub, q_sub_blk, D), axis=3)
     coarse_kv = mx.max(mx.matmul(q_sub, k_mean[:, None, :, :].transpose(0, 1, 3, 2)) * scale, axis=1)
 
+    ranges = _aligned_q_ranges(
+        n_vid, S, lh * lw, q_tile, pin_first_frame=pin_first_frame,
+        bt=bt, nh_nw=nh * nw, nt=nt, keep_frac=keep_frac if pin_self_blocks else 1.0,
+    )
     out_chunks = []
-    for start in range(0, S, q_tile):
-        end = min(start + q_tile, S)
+    for start, end, sb0, sb1 in ranges:
         sub0 = start // q_sub_blk
         sub1 = max(sub0 + 1, (end + q_sub_blk - 1) // q_sub_blk)
         tile_scores = mx.max(coarse_kv[:, sub0:sub1, :], axis=1)
-        top_idx = mx.argpartition(-tile_scores, kth=k_sel - 1, axis=-1)[:, :k_sel].astype(mx.uint32)
-        sel_idx = top_idx[:, :, None, None]
-        k_cat = mx.take_along_axis(k_blk, sel_idx, axis=1).reshape(1, Hkv, k_sel * blk_sz, D)
-        v_cat = mx.take_along_axis(v_blk, sel_idx, axis=1).reshape(1, Hkv, k_sel * blk_sz, D)
-        if k_alw is not None and v_alw is not None:
-            k_cat = mx.concatenate([k_cat, k_alw], axis=2)
-            v_cat = mx.concatenate([v_cat, v_alw], axis=2)
-        out_tile = mx.fast.scaled_dot_product_attention(q[:, :, start:end, :], k_cat, v_cat, scale=scale, sinks=sinks)
+        pin = pin_self_blocks and sb1 > sb0
+        ks = min(n_blk, max(k_sel, sb1 - sb0)) if pin else k_sel
+        if ks >= n_blk:
+            out_tile = mx.fast.scaled_dot_product_attention(q[:, :, start:end, :], k, v, scale=scale, sinks=sinks)
+        else:
+            sel_scores = _pin_self_scores(tile_scores, sb0, sb1, n_blk) if pin else tile_scores
+            top_idx = mx.argpartition(-sel_scores, kth=ks - 1, axis=-1)[:, :ks].astype(mx.uint32)
+            sel_idx = top_idx[:, :, None, None]
+            k_cat = mx.take_along_axis(k_blk, sel_idx, axis=1).reshape(1, Hkv, ks * blk_sz, D)
+            v_cat = mx.take_along_axis(v_blk, sel_idx, axis=1).reshape(1, Hkv, ks * blk_sz, D)
+            if k_f0 is not None and v_f0 is not None:
+                k_cat = mx.concatenate([k_f0, k_cat], axis=2)
+                v_cat = mx.concatenate([v_f0, v_cat], axis=2)
+            if k_alw is not None and v_alw is not None:
+                k_cat = mx.concatenate([k_cat, k_alw], axis=2)
+                v_cat = mx.concatenate([v_cat, v_alw], axis=2)
+            out_tile = mx.fast.scaled_dot_product_attention(q[:, :, start:end, :], k_cat, v_cat, scale=scale, sinks=sinks)
         mx.async_eval(out_tile)
         out_chunks.append(out_tile)
         if len(out_chunks) > 2:
@@ -369,6 +432,7 @@ class Magi2DenseLayer482BMLX:
         sparse_keep_frac: float | None = None,
         n_vid: int = 0,
         lat_shape: tuple[int, int, int] = (1, 1, 1),
+        pin_first_frame: bool = False,
     ) -> mx.array:
         rows = x.shape[0]
         xn = rms_norm_grouped_mlx(x, self.attn_pre_norm, sizes, 1e-6, mx.bfloat16)
@@ -389,7 +453,8 @@ class Magi2DenseLayer482BMLX:
         scale = 1.0 / math.sqrt(HEAD_DIM)
         if sparse_keep_frac is not None:
             out = gqa_block_sparse_sdpa(
-                q, k, v, self.sinks, scale, n_vid=n_vid, lat_shape=lat_shape, keep_frac=sparse_keep_frac
+                q, k, v, self.sinks, scale, n_vid=n_vid, lat_shape=lat_shape,
+                keep_frac=sparse_keep_frac, pin_first_frame=pin_first_frame,
             )[0].transpose(1, 0, 2)
         else:
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, sinks=self.sinks)[0].transpose(1, 0, 2)
@@ -410,19 +475,25 @@ class Magi2DenseLayer482BMLX:
         sparse_keep_frac: float | None = None,
         n_vid: int = 0,
         lat_shape: tuple[int, int, int] = (1, 1, 1),
+        pin_first_frame: bool = False,
+        fast_mhc: bool = False,
+        mhc_proj_dtype: str = "fp32",
     ) -> mx.array:
         s = x.reshape(x.shape[0], NUM_STREAM, HIDDEN_SIZE)
-        hp, hr, inp = mhc_pre_mlx(s, self.mhc_attn_w, self.mhc_attn_b, sizes, num_modality=NUM_MODALITY)
+        _pre = (lambda *a, **kw: mhc_pre_metal(*a, proj_dtype=mhc_proj_dtype, **kw)) if fast_mhc else mhc_pre_mlx
+        _post = mhc_post_metal if fast_mhc else mhc_post_mlx
+        hp, hr, inp = _pre(s, self.mhc_attn_w, self.mhc_attn_b, sizes, num_modality=NUM_MODALITY)
         a_out = self.run_attention(
-            inp, rope, sizes, perm, inv_perm, sparse_keep_frac=sparse_keep_frac, n_vid=n_vid, lat_shape=lat_shape
+            inp, rope, sizes, perm, inv_perm, sparse_keep_frac=sparse_keep_frac,
+            n_vid=n_vid, lat_shape=lat_shape, pin_first_frame=pin_first_frame,
         )
-        s = mhc_post_mlx(s, a_out, hp, hr)
+        s = _post(s, a_out, hp, hr)
         mx.eval(s)
 
-        hp, hr, inp = mhc_pre_mlx(s, self.mhc_mlp_w, self.mhc_mlp_b, sizes, num_modality=NUM_MODALITY)
+        hp, hr, inp = _pre(s, self.mhc_mlp_w, self.mhc_mlp_b, sizes, num_modality=NUM_MODALITY)
         xn = rms_norm_grouped_mlx(inp, self.mlp_pre_norm, sizes, 1e-6, mx.bfloat16)
         mlp_out = self.mlp_down(swiglu7_chunk_mlx(self.mlp_gu(xn, sizes)), sizes)
-        s = mhc_post_mlx(s, mlp_out, hp, hr)
+        s = _post(s, mlp_out, hp, hr)
         return s.reshape(x.shape[0], -1)
 
 
@@ -550,6 +621,7 @@ class Magi2MoELayer482BFullMLX:
         sparse_keep_frac: float | None = None,
         n_vid: int = 0,
         lat_shape: tuple[int, int, int] = (1, 1, 1),
+        pin_first_frame: bool = False,
     ) -> mx.array:
         rows = x.shape[0]
         xn = rms_norm_grouped_mlx(x, self.attn_pre_norm, sizes, 1e-6, mx.bfloat16)
@@ -570,7 +642,8 @@ class Magi2MoELayer482BFullMLX:
         scale = 1.0 / math.sqrt(HEAD_DIM)
         if sparse_keep_frac is not None:
             out = gqa_block_sparse_sdpa(
-                q, k, v, self.sinks, scale, n_vid=n_vid, lat_shape=lat_shape, keep_frac=sparse_keep_frac
+                q, k, v, self.sinks, scale, n_vid=n_vid, lat_shape=lat_shape,
+                keep_frac=sparse_keep_frac, pin_first_frame=pin_first_frame,
             )[0].transpose(1, 0, 2)
         else:
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, sinks=self.sinks)[0].transpose(1, 0, 2)
@@ -583,7 +656,7 @@ class Magi2MoELayer482BFullMLX:
     def run_moe_mlp(
         self,
         x_mid: mx.array,
-        chunk_tokens: int = 8192,
+        chunk_tokens: int = 16384,
         head_eval_stride: int = 4,
     ) -> mx.array:
         S = x_mid.shape[0]
@@ -597,7 +670,6 @@ class Magi2MoELayer482BFullMLX:
 
         def _head_chunk(xh_h: mx.array, e_flat: mx.array, p_flat: mx.array, h: int, slen: int) -> mx.array:
             order = mx.argsort(e_flat)
-            inv_order = mx.argsort(order)
             e_sorted = e_flat[order].astype(mx.uint32)
             tok_ids = (order // self.moe_top_k).astype(mx.uint32)
             x_g = xh_h[tok_ids][:, None, :]
@@ -634,7 +706,9 @@ class Magi2MoELayer482BFullMLX:
             )[:, 0, :]
             p_eff = (p_flat[order].astype(mx.float32) * self.w_d_s2[base:end][e_sorted])[:, None]
             weighted = down.astype(mx.float32) * p_eff
-            return mx.sum(weighted[inv_order].reshape(slen, self.moe_top_k, self.moe_head_dim), axis=1).astype(x_mid.dtype)
+            acc = mx.zeros((slen, self.moe_head_dim), dtype=mx.float32)
+            acc = acc.at[tok_ids].add(weighted)
+            return acc.astype(x_mid.dtype)
 
         head_outs: list[mx.array] = []
         for h in range(self.moe_num_heads):
@@ -669,7 +743,7 @@ class Magi2MoELayer482BFullMLX:
         sizes: list[int],
         *,
         use_lora: bool = True,
-        chunk_tokens: int = 8192,
+        chunk_tokens: int = 16384,
         head_eval_stride: int = 4,
     ) -> mx.array:
         xn = rms_norm_grouped_mlx(x, self.mlp_pre_norm, sizes, 1e-6, mx.bfloat16)
@@ -694,14 +768,19 @@ class Magi2MoELayer482BFullMLX:
         inv_perm: mx.array | None = None,
         *,
         use_lora: bool = True,
-        chunk_tokens: int = 8192,
+        chunk_tokens: int = 16384,
         head_eval_stride: int = 4,
         sparse_keep_frac: float | None = None,
         n_vid: int = 0,
         lat_shape: tuple[int, int, int] = (1, 1, 1),
+        pin_first_frame: bool = False,
+        fast_mhc: bool = False,
+        mhc_proj_dtype: str = "fp32",
     ) -> mx.array:
         s = x.reshape(x.shape[0], NUM_STREAM, HIDDEN_SIZE)
-        hp, hr, inp = mhc_pre_mlx(s, self.mhc_attn_w, self.mhc_attn_b, sizes, num_modality=1)
+        _pre = (lambda *a, **kw: mhc_pre_metal(*a, proj_dtype=mhc_proj_dtype, **kw)) if fast_mhc else mhc_pre_mlx
+        _post = mhc_post_metal if fast_mhc else mhc_post_mlx
+        hp, hr, inp = _pre(s, self.mhc_attn_w, self.mhc_attn_b, sizes, num_modality=1)
         a_out = self.run_attention(
             inp,
             rope,
@@ -712,15 +791,16 @@ class Magi2MoELayer482BFullMLX:
             sparse_keep_frac=sparse_keep_frac,
             n_vid=n_vid,
             lat_shape=lat_shape,
+            pin_first_frame=pin_first_frame,
         )
-        s = mhc_post_mlx(s, a_out, hp, hr)
+        s = _post(s, a_out, hp, hr)
         mx.eval(s)
 
-        hp, hr, inp = mhc_pre_mlx(s, self.mhc_mlp_w, self.mhc_mlp_b, sizes, num_modality=1)
+        hp, hr, inp = _pre(s, self.mhc_mlp_w, self.mhc_mlp_b, sizes, num_modality=1)
         mlp_out = self.run_mlp(
             inp, sizes, use_lora=use_lora, chunk_tokens=chunk_tokens, head_eval_stride=head_eval_stride
         )
-        s = mhc_post_mlx(s, mlp_out, hp, hr)
+        s = _post(s, mlp_out, hp, hr)
         return s.reshape(x.shape[0], -1)
 
     def forward_batch(
@@ -732,16 +812,20 @@ class Magi2MoELayer482BFullMLX:
         inv_perms: list[mx.array | None],
         *,
         use_lora: bool = True,
-        chunk_tokens: int = 8192,
+        chunk_tokens: int = 16384,
         head_eval_stride: int = 4,
         sparse_keep_frac: float | None = None,
         n_vids: list[int] | None = None,
         lat_shapes: list[tuple[int, int, int]] | None = None,
+        pin_first_frames: list[bool] | None = None,
+        fast_mhc: bool = False,
+        mhc_proj_dtype: str = "fp32",
     ) -> list[mx.array]:
         """Run B clips with isolated Attention and fused shared-weight MoE + shared MLP."""
         bsz = len(h_list)
         nv = n_vids if n_vids is not None else [0] * bsz
         ls = lat_shapes if lat_shapes is not None else [(1, 1, 1)] * bsz
+        pff = pin_first_frames if pin_first_frames is not None else [False] * bsz
         if bsz == 1:
             return [
                 self.__call__(
@@ -756,9 +840,14 @@ class Magi2MoELayer482BFullMLX:
                     sparse_keep_frac=sparse_keep_frac,
                     n_vid=nv[0],
                     lat_shape=ls[0],
+                    pin_first_frame=pff[0],
+                    fast_mhc=fast_mhc,
+                    mhc_proj_dtype=mhc_proj_dtype,
                 )
             ]
 
+        _pre = (lambda *a, **kw: mhc_pre_metal(*a, proj_dtype=mhc_proj_dtype, **kw)) if fast_mhc else mhc_pre_mlx
+        _post = mhc_post_metal if fast_mhc else mhc_post_mlx
         xn_list: list[mx.array] = []
         lens: list[int] = []
         clip_states: list[tuple[mx.array, mx.array, mx.array, mx.array, int]] = []
@@ -767,7 +856,7 @@ class Magi2MoELayer482BFullMLX:
             rows_c = int(x_c.shape[0])
             sizes_c = sizes_list[idx]
             s_c = x_c.reshape(rows_c, NUM_STREAM, HIDDEN_SIZE)
-            hp_a, hr_a, inp_a = mhc_pre_mlx(s_c, self.mhc_attn_w, self.mhc_attn_b, sizes_c, num_modality=1)
+            hp_a, hr_a, inp_a = _pre(s_c, self.mhc_attn_w, self.mhc_attn_b, sizes_c, num_modality=1)
             a_out = self.run_attention(
                 inp_a,
                 ropes[idx],
@@ -778,10 +867,11 @@ class Magi2MoELayer482BFullMLX:
                 sparse_keep_frac=sparse_keep_frac,
                 n_vid=nv[idx],
                 lat_shape=ls[idx],
+                pin_first_frame=pff[idx],
             )
-            s_c = mhc_post_mlx(s_c, a_out, hp_a, hr_a)
+            s_c = _post(s_c, a_out, hp_a, hr_a)
 
-            hp_m, hr_m, inp_m = mhc_pre_mlx(s_c, self.mhc_mlp_w, self.mhc_mlp_b, sizes_c, num_modality=1)
+            hp_m, hr_m, inp_m = _pre(s_c, self.mhc_mlp_w, self.mhc_mlp_b, sizes_c, num_modality=1)
             xn_c = rms_norm_grouped_mlx(inp_m, self.mlp_pre_norm, sizes_c, 1e-6, mx.bfloat16)
             mod_c = self.mod_down(swiglu7_chunk_mlx(self.mod_gu(xn_c, sizes_c)), sizes_c)
             xn_list.append(xn_c)
@@ -806,7 +896,7 @@ class Magi2MoELayer482BFullMLX:
         for s_c, hp_m, hr_m, mod_c, rows_c in clip_states:
             mlp_c = comb_all[off : off + rows_c] + mod_c
             off += rows_c
-            outs.append(mhc_post_mlx(s_c, mlp_c, hp_m, hr_m).reshape(rows_c, -1))
+            outs.append(_post(s_c, mlp_c, hp_m, hr_m).reshape(rows_c, -1))
         return outs
 
 
@@ -1009,15 +1099,19 @@ class Magi2Model482BMLX:
         lora_strength: float = 1.0,
         skip_edge_lora: bool = True,
         sparse_keep_frac: float | None = None,
-        chunk_tokens: int = 8192,
-        head_eval_stride: int = 2,
+        chunk_tokens: int = 16384,
+        head_eval_stride: int = 4,
         mlx_cache_limit_gib: float = 12.0,
+        fast_mhc: bool = False,
+        mhc_proj_dtype: str = "fp32",
     ) -> None:
         self.mg2l_dir = Path(mg2l_dir)
         self.sparse_keep_frac = sparse_keep_frac
         self.chunk_tokens = chunk_tokens
         self.head_eval_stride = head_eval_stride
         self.mlx_cache_limit_gib = mlx_cache_limit_gib
+        self.fast_mhc = fast_mhc
+        self.mhc_proj_dtype = mhc_proj_dtype
         if mlx_cache_limit_gib > 0:
             limit_bytes = int(mlx_cache_limit_gib * (1024**3))
             mx.set_cache_limit(limit_bytes)
@@ -1072,6 +1166,7 @@ class Magi2Model482BMLX:
         h_list: list[mx.array] = []
         n_vids: list[int] = []
         lat_shapes: list[tuple[int, int, int]] = []
+        pin_first_frames: list[bool] = []
         mod_nps: list[np.ndarray] = []
 
         for it in items:
@@ -1096,6 +1191,7 @@ class Magi2Model482BMLX:
             h_list.append(hidden)
             n_vids.append(int(it["n_vid"]))
             lat_shapes.append(tuple(it["lat_shape"]))
+            pin_first_frames.append(bool(it.get("pin_first_frame", False)))
 
         # Kick off first streamed MoE shard BEFORE dense layers 0 and 1 run!
         if self.streamer.streamed_order:
@@ -1123,6 +1219,9 @@ class Magi2Model482BMLX:
                         sparse_keep_frac=None,
                         n_vid=n_vids[i],
                         lat_shape=lat_shapes[i],
+                        pin_first_frame=pin_first_frames[i],
+                        fast_mhc=self.fast_mhc,
+                        mhc_proj_dtype=self.mhc_proj_dtype,
                     )
                     for i in range(bsz)
                 ]
@@ -1142,6 +1241,9 @@ class Magi2Model482BMLX:
                     sparse_keep_frac=self.sparse_keep_frac,
                     n_vids=n_vids,
                     lat_shapes=lat_shapes,
+                    pin_first_frames=pin_first_frames,
+                    fast_mhc=self.fast_mhc,
+                    mhc_proj_dtype=self.mhc_proj_dtype,
                 )
                 # Exactly 1 layer-boundary sync so streamed weights can be dropped safely without pipeline thrash
                 mx.eval(*h_list)
@@ -1443,6 +1545,8 @@ def denoise_482b_batch(
     audio_len: int,
     steps: int = 6,
     sampler: str = "euler",
+    audio_sampler: str = "same",
+    unipc_schedule: str = "logsnr",
     video_shift: float = 7.0,
     audio_shift: float = 3.0,
     lora_first_step: int = 1,
@@ -1456,14 +1560,16 @@ def denoise_482b_batch(
     V = T * H * W
     A = audio_len
 
-    if sampler == "unipc2":
-        v_ts = unipc2_schedule(steps, video_shift)
-        a_ts = unipc2_schedule(steps, audio_shift)
-    elif sampler == "euler":
-        v_ts = shifted_sigmas(steps, video_shift)
-        a_ts = shifted_sigmas(steps, audio_shift)
-    else:
+    if sampler not in ("euler", "unipc2"):
         raise ValueError(f"Unsupported sampler {sampler!r}; expected 'euler' or 'unipc2'")
+    eff_a_sampler = sampler if audio_sampler == "same" else audio_sampler
+    if eff_a_sampler not in ("euler", "unipc2"):
+        raise ValueError(f"Unsupported audio_sampler {audio_sampler!r}; expected 'same', 'euler' or 'unipc2'")
+    if unipc_schedule not in ("logsnr", "shifted"):
+        raise ValueError(f"Unsupported unipc_schedule {unipc_schedule!r}; expected 'logsnr' or 'shifted'")
+
+    v_ts = unipc2_schedule(steps, video_shift) if (sampler == "unipc2" and unipc_schedule == "logsnr") else shifted_sigmas(steps, video_shift)
+    a_ts = unipc2_schedule(steps, audio_shift) if (eff_a_sampler == "unipc2" and unipc_schedule == "logsnr") else shifted_sigmas(steps, audio_shift)
 
     clip_ctx: list[dict[str, Any]] = []
     for ci, c in enumerate(clips):
@@ -1516,7 +1622,7 @@ def denoise_482b_batch(
             "video": v0,
             "audio": a0,
             "v_solver": UniPC2RF() if sampler == "unipc2" else None,
-            "a_solver": UniPC2RF() if sampler == "unipc2" else None,
+            "a_solver": UniPC2RF() if eff_a_sampler == "unipc2" else None,
         })
 
     def _hold_vid(v: mx.array, first_lat: mx.array | None) -> mx.array:
@@ -1558,6 +1664,7 @@ def denoise_482b_batch(
                 "time_features": sinusoidal_time_embedding(64, mx.array(raw_t)),
                 "n_vid": V,
                 "lat_shape": grid,
+                "pin_first_frame": ctx["first_lat"] is not None,
             })
 
         outs = model.forward_batch(batch_items, use_lora=use_lora, log_layers=(i == 0))
@@ -1567,11 +1674,13 @@ def denoise_482b_batch(
         for ctx, out in zip(clip_ctx, outs):
             v_vel = mx.transpose(out[:V, :48].reshape(T, H, W, 48), (3, 0, 1, 2))
             a_vel = out[V : V + A]
-            if ctx["v_solver"] is not None and ctx["a_solver"] is not None:
+            if ctx["v_solver"] is not None:
                 v_next = ctx["v_solver"].advance(ctx["video"], v_vel, float(v_ts[i]), float(v_ts[i + 1]))
-                a_next = ctx["a_solver"].advance(ctx["audio"], a_vel, float(a_ts[i]), float(a_ts[i + 1]))
             else:
                 v_next = ctx["video"] - v_vel * dv
+            if ctx["a_solver"] is not None:
+                a_next = ctx["a_solver"].advance(ctx["audio"], a_vel, float(a_ts[i]), float(a_ts[i + 1]))
+            else:
                 a_next = ctx["audio"] - a_vel * da
             ctx["video"] = _hold_vid(v_next, ctx["first_lat"])
             ctx["audio"] = _hold_aud(a_next, ctx["guide_aud"])
@@ -1609,6 +1718,8 @@ def denoise_482b(
     seed: int = 42,
     steps: int = 6,
     sampler: str = "euler",
+    audio_sampler: str = "same",
+    unipc_schedule: str = "logsnr",
     video_shift: float = 7.0,
     audio_shift: float = 3.0,
     first_frame_latent: mx.array | None = None,
@@ -1639,6 +1750,8 @@ def denoise_482b(
         audio_len=audio_len,
         steps=steps,
         sampler=sampler,
+        audio_sampler=audio_sampler,
+        unipc_schedule=unipc_schedule,
         video_shift=video_shift,
         audio_shift=audio_shift,
         lora_first_step=lora_first_step,

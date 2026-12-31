@@ -6,18 +6,54 @@
 
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-M5%20Max%20%2F%20MLX%200.33.0-000000?logo=apple)](https://github.com/ml-explore/mlx)
 [![Model](https://img.shields.io/badge/Model-MAGI--2%20482B%20%2B%20Preview%20114B-blue)](https://huggingface.co/sand-ai/MAGI-2)
-[![Status](https://img.shields.io/badge/Status-v0.4.0%20482B%20純MLX實機驗證通過-brightgreen)](#v040-新突破純-mlx-magi-2-482b-nvfp4-實機跑通-m5-max-128-gb)
+[![Status](https://img.shields.io/badge/Status-v0.5.0%20純MLX畫質修復與mHC融合版-brightgreen)](#v050-更新完整-wan22_vae169-撕裂根治metal-mhc-融合與-bt709)
 [![Code License](https://img.shields.io/badge/Code%20License-Apache%202.0-green)](LICENSE)
 [![Audio VAE](https://img.shields.io/badge/Audio%20VAE-Stability%20AI%20%2F%20EAR__VAE-orange)](THIRD_PARTY_NOTICES.md)
 
-> **`v0.4.0` 最新進展（旗艦 482B 已在 M5 Max 128 GB 純 MLX 零 PyTorch 實機出片）：**
-> 隨 Sand.ai 開源 **MAGI-2 482B（`~27B` 活化 MoE）**，本倉庫新增獨立模組 **`magi2_482b/`** 與 `run_magi2_482b.py`，將 `mesmertech/MAGI-2-NVFP4` 全 41 片權重轉為 16 KiB 對齊 `.mg2l` 格式（硬碟佔 `254 GiB`）。於 **Apple M5 Max 128 GB** 實測，有上限 `F_NOCACHE` 串流可達 **`13.19–13.97 GiB/s`**、暴露等待僅 **`0.02–0.03 s`**（40 層 `active` 穩定釘在 `13.10–13.20 GiB`），完成 **540p 5s @12.5fps + 44.1 kHz 立體聲**僅需 **`16.45 分`**（6 步 DMD2 v3 LoRA）與 **`19.30 分`**（8 步無 LoRA `unipc2_bh2_logsnr`）——**比舊版 114B Preview 40 步更快、更自然、音訊音量高出 9–11 dB**。
+> **`v0.5.0` 最新進展（完整 `Wan2.2_VAE`、16:9 撕裂根治、Fused Metal mHC、`BT.709 colr` 與音訊解耦）：**
+> 本版針對 **MAGI-2 482B** 純 MLX 推論堆疊進行品質、正確性與 mHC 算子全面升級：
+> - **純 MLX 完整 `Wan2.2_VAE` 解碼器（`110/110 strict=True`，預設 `--vae-decoder wan22`）**：同顆潛空間對比 `TurboVAED`，**人臉銳利度 `1.854×`**、全圖 `1.447×`，解碼僅多 `+27.9 s`（`40.27 s` vs `12.40 s`）。
+> - **影格對齊＋自有空間塊釘選 `Sparse30`（`gqa_block_sparse_sdpa`）＋ I2V `pin_first_frame=True`**：根治 16:9 約 3 秒處頭巾下緣橫向撕裂（修正前未對齊 `q_tile=4096` 切裂空間塊，修正後 `w_disc` 斷崖 `0.7076 → 0.4470`）。
+> - **Fused Metal mHC（`--fast-mhc`）＋ `fp32` scatter-add MoE**：`mhc_post_metal` **`9.25×`**、`mhc_mix4_metal` **`6.59×`**（bit-exact）、`sinkhorn20_compiled`（`1.11–1.17 ms`）、`mhc_pre_metal` 最高 **`4.44×`**（`bf16` chunk `2048`），以 `fp32` scatter-add 取代每層 64 次 `argsort`（推估 6 步 540p 搭完整 `Wan2.2_VAE` 約 `~13.6 min`，較 `v0.4.0` `16.45 min` 更快更銳）。
+> - **色彩與音訊修正**：補齊 **`BT.709 tv` + `colr nclx`** MP4 標記（根治 VLC 等播放器偏紅），並新增 **`--audio-sampler euler`** 解耦音訊採樣（消滅 8 步 `UniPC2` 雙聲過衝）。
+> - **Release 附件說明**：`v0.5.0` Release 所附 `magi2_482b_closeup_540p_5s.mp4`（`12m47s`, `896×512 @ 12.5 fps`, `BT.709`）與 `magi2_482b_flower_market_1080p_25fps.mp4`（`1920×1088 @ 25 fps`）係以**StereoSurfer 內部加速分支（尚未開源）**算成，詳見下方說明；本版不另發佈公開技術長文 Gist。
 
-> **範圍與授權說明：** `magi2_482b/` 執行 **MAGI-2 482B**（`sand-ai/MAGI-2`／`mesmertech/MAGI-2-NVFP4`，MAGI Model Community License），搭配 `EAR_VAE` 44.1 kHz 立體聲與 `TurboVAED`／`Wan2.2_VAE`。既有 `magi2_mlx/` 持續支援 **MAGI-2 Preview 114B**（Apache-2.0），詳見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+> **範圍與授權說明：** `magi2_482b/` 執行 **MAGI-2 482B**（`sand-ai/MAGI-2`／`mesmertech/MAGI-2-NVFP4`，MAGI Model Community License），搭配 `EAR_VAE` 44.1 kHz 立體聲與 `Wan2.2_VAE`／`TurboVAED`。既有 `magi2_mlx/` 持續支援 **MAGI-2 Preview 114B**（Apache-2.0），詳見 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 
-## `v0.4.0` 新突破：純 MLX MAGI-2 482B NVFP4 實機跑通 M5 Max 128 GB
+## `v0.5.0` 更新：完整 `Wan2.2_VAE`、16:9 撕裂根治、Metal mHC 融合與 `BT.709`
+
+### 一、純 MLX 完整 `Wan2.2_VAE` vs `TurboVAED`（同顆潛空間、人臉銳度 `1.854×`）
+<p align="center">
+  <img src="assets/vae_ab_turbo_vs_wan22.jpg" width="960" alt="同一顆 MAGI-2 482B 潛空間之 TurboVAED 與完整純 MLX Wan2.2_VAE 解碼對照" />
+</p>
+
+### 二、根治 16:9 約 3 秒左上角橫向撕裂（`f35–f37`, `y ≈ 64`）
+在 `896×512`（每潛空間幀 `1,792` token）下，原本未對齊的 `q_tile = 4096` 在 `4 × 4096 = 16,384 = 9 × 1,792 + 256` 橫切 `(t=9, h=4, w=32)`，把 32 個孤立 token 留在上一分塊尾端、搶不到自身空間塊。改為完整影格對齊（`_aligned_q_ranges`）＋強制釘選自有空間塊（`_pin_self_scores`）後，同時消除顯性 `t=9, h=4, w=32` 撕裂與隱藏的 `t=6, h=27, w=24` 接縫（`3 × 4096 = 12,288`）：
+
+<p align="center">
+  <img src="assets/closeup_tear_fix_compare.jpg" width="960" alt="f35 至 f38 左上角 1:1 裁切：修復前未對齊撕裂 vs 修復後影格對齊加自塊釘選" />
+</p>
+
+### 三、16:9 大臉特寫三方公平對照 vs MiniMax H3（`seed = 2027`, `BT.709 tv`）
+<p align="center">
+  <img src="assets/closeup_3way_magi2_vs_h3.jpg" width="960" alt="三人特寫三方對照（Ref、MAGI-2 482B 540p、MiniMax H3 512p、MiniMax H3 768p，0.00s / 2.88s / 4.80s）" />
+</p>
+
+| 實測指標（除註明外均統一 `896×512` 網格，5 s） | **MAGI-2 482B `540p`*** | **MiniMax H3 `512p`** | **MiniMax H3 `768p`** |
+| --- | ---: | ---: | ---: |
+| **總耗時／幀率** | `12m47s`（`766.5 s`）/ `12.5 fps`（`65 f`） | **`2m10s`（`130 s`）** / **`24 fps`**（`124 f`） | `5m38s`（`338 s`）/ **`24 fps`**（`124 f`） |
+| **`f0` 全圖／3 臉 PSNR vs Ref** | **`32.86 / 31.08 dB`** | `28.19 / 27.03 dB` | `30.25 / 29.13 dB` |
+| **色偏 `R−B`（`f0`／中段）** | **`−0.01 / +0.98`** | `+1.89 / +2.26` | `+1.24 / +2.58` |
+| **動態 `t1+` 3 臉銳利度（Lap）** | **`775.7`**（`2.60×` / `1.89×`） | `298.5` | `409.7`（原生 `173.0`） |
+| **`d2` 閃爍／`clip%`／音訊 RMS** | `6.994` / `0.444%` / `-44.07 dB` | **`5.449`** / **`0.278%`** / `-48.02 dB` | `5.948` / `0.336%` / `-54.61 dB` |
+
+> *`*` Release `v0.5.0` 所附之 `MAGI-2 482B 540p` 特寫 MP4（`12m47s`）與 `1080p@25fps` 花市 MP4 係以 **StereoSurfer 內部加速分支（尚未開源）** 生成。公開版 `v0.5.0` 完整提供 `Wan2.2_VAE`、影格對齊自塊釘選 `Sparse30`、Fused Metal mHC（`--fast-mhc`）、`BT.709 colr` 與解耦 `--audio-sampler` 修復。*
+
+---
+
+## 前期版本（`v0.4.0`）：純 MLX MAGI-2 482B NVFP4 實機跑通 M5 Max 128 GB
 
 完全相同的陽光花市人像英語對白提示詞（`896×512`, `5.0 s`），同機 M5 Max 128 GB、零 PyTorch：
 
@@ -53,21 +89,23 @@ python scripts/fetch_482b_companions.py --conns 8 --include-lora
 # 2. 下載、驗 SHA-256 並轉檔全 41 片 NVFP4 為 16 KiB 對齊 .mg2l（加 --delete-raw 約佔 254 GiB）
 python scripts/fetch_and_convert_482b.py --shards 1,2,3,40,41,4-39 --conns 8 --delete-raw
 
-# 3. 6 步 DMD2 v3 LoRA（M5 Max 128 GB 實測約 16.5 分）
+# 3. 6 步 DMD2 v3 LoRA（完整 Wan2.2_VAE + Metal mHC 融合 + BT.709 colr；M5 Max 128 GB 推估約 ~13.6 分）
 python run_magi2_482b.py \
   --prompt-file path/to/prompt.json \
   --text-embeds outputs/portrait_text_embeds.safetensors \
   --output outputs/portrait_482b_6step_dmd2.mp4 \
   --save-latents outputs/portrait_482b_6step_dmd2_latents.safetensors \
-  --sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --sampler euler --audio-sampler euler --steps 6 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --vae-decoder wan22 --fast-mhc --mhc-proj-dtype bf16 \
   --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
 
-# 4. 8 步無 LoRA UniPC2 BH2 LogSNR（實測約 19.3 分，材質更乾淨、音訊 -19.96 dB 更響亮）
+# 4. 8 步無 LoRA UniPC2 視訊＋解耦 Euler 音訊（材質乾淨、消除二階音訊過衝）
 python run_magi2_482b.py \
   --text-embeds outputs/portrait_text_embeds.safetensors \
   --output outputs/portrait_482b_8step_unipc2.mp4 \
   --save-latents outputs/portrait_482b_8step_unipc2_latents.safetensors \
-  --no-lora --sampler unipc2 --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --no-lora --sampler unipc2 --audio-sampler euler --steps 8 --resolution 540p --aspect-ratio 16:9 --seconds 5.0 --fps 12.5 \
+  --vae-decoder wan22 --fast-mhc --mhc-proj-dtype fp32 \
   --resident-layers 0 --cache-limit-gib 12.0 --sparse 0.30
 ```
 

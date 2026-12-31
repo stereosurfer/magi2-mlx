@@ -7,7 +7,7 @@ Supports:
   - Guide audio (--guide-audio locking audio latent at sigma=0) & noise variation (--variation)
   - 6/8-step DMD2 v3 LoRA (--sampler euler, optional --lora-first-step) OR 8-step no-LoRA (--no-lora --sampler unipc2)
   - Bounded-RAM F_NOCACHE streaming (--cache-limit-gib 12.0 --resident-layers 0)
-  - Pure-MLX TurboVAED video decode + Pure-MLX EAR_VAE 44.1 kHz stereo audio decode + ffmpeg MP4 mux
+  - Pure-MLX full Wan2.2_VAE (default, ~1.85x sharper faces) or TurboVAED video decode + EAR_VAE 44.1 kHz stereo + BT.709 MP4 mux
 
 Override default weight root via MAGI2_482B_HOME (defaults to current working directory).
 """
@@ -203,6 +203,38 @@ def decode_videos_turbo_vaed_mlx(
     return frames_list, dt
 
 
+def decode_videos_wan22_mlx(
+    video_lats: list[mx.array], wan_vae_path: Path, fps: float
+) -> tuple[list[np.ndarray], float]:
+    """Decode B [48, T, H, W] normalized video latents loading full Wan2.2_VAE (FP32, strict=True) ONCE."""
+    from magi2_482b.wan22_decoder import Wan22Decoder
+
+    t0 = time.perf_counter()
+    vae = Wan22Decoder.from_pretrained(wan_vae_path, dtype=mx.float32, strict=True)
+    frames_list: list[np.ndarray] = []
+    for vl in video_lats:
+        vid = vae.decode(
+            vl[None].astype(mx.float32),
+            channels_first=True,
+            denormalize=True,
+            clamp=True,
+            output_float32=True,
+        )[0]
+        mx.eval(vid)
+        vid_np = np.asarray(vid.astype(mx.float32))
+        frames = np.clip((vid_np * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8).transpose(1, 2, 3, 0)
+        if fps == 25.0:
+            frames = np.concatenate([frames, frames[-1:]], axis=0)
+        frames_list.append(frames)
+        del vid
+    dt = time.perf_counter() - t0
+    del vae
+    gc.collect()
+    mx.clear_cache()
+    print(f"[phase4] Wan2.2_VAE MLX decoded {len(frames_list)} clip(s) {frames_list[0].shape} in {dt:.2f}s", flush=True)
+    return frames_list, dt
+
+
 def decode_audios_ear_vae_mlx(
     audio_lats: list[mx.array], weights_path: Path, stats_path: Path
 ) -> tuple[list[np.ndarray], float]:
@@ -239,8 +271,11 @@ def save_mp4(path: Path, frames: np.ndarray, fps: float, audio: np.ndarray, sr: 
             ffmpeg, "-y", "-loglevel", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:",
             "-i", str(wav_path),
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
             "-c:v", "libx264", "-crf", "17", "-preset", "medium", "-pix_fmt", "yuv420p", "-bf", "0",
+            "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-c:a", "aac", "-b:a", "192k", "-shortest",
+            "-movflags", "+faststart+write_colr",
             str(path),
         ]
         subprocess.run(cmd, input=np.ascontiguousarray(frames).tobytes(), check=True)
@@ -271,6 +306,9 @@ def main() -> None:
     ap.add_argument("--lora-strength", type=float, default=1.0)
     ap.add_argument("--lora-first-step", type=int, default=1, help="1-indexed step where LoRA turns on (e.g. 5 for 8-step)")
     ap.add_argument("--sampler", choices=["euler", "unipc2"], default="euler")
+    ap.add_argument("--audio-sampler", choices=["same", "euler", "unipc2"], default="same", help="Audio solver override (euler avoids 2nd-order overshoot on 8-step UniPC2)")
+    ap.add_argument("--unipc-schedule", choices=["logsnr", "shifted"], default="logsnr", help="Sigma schedule for UniPC2RF (logsnr or shifted)")
+    ap.add_argument("--vae-decoder", choices=["wan22", "turbo"], default="wan22", help="Final video VAE decoder (wan22 gives ~1.85x sharper faces vs turbo)")
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--resolution", choices=list(SIZES), default="540p")
     ap.add_argument("--aspect-ratio", default="16:9")
@@ -279,8 +317,10 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resident-layers", type=int, default=0)
     ap.add_argument("--cache-limit-gib", type=float, default=12.0, help="MLX Metal buffer cache limit in GiB")
-    ap.add_argument("--chunk-tokens", type=int, default=8192)
+    ap.add_argument("--chunk-tokens", type=int, default=16384)
     ap.add_argument("--sparse", type=float, default=0.30, help="GQA block-sparse keep frac (1.0 for dense)")
+    ap.add_argument("--fast-mhc", action="store_true", help="Enable fused Metal mHC kernels (up to 9.25x mhc_post, 6.59x bit-exact mhc_mix4)")
+    ap.add_argument("--mhc-proj-dtype", choices=["fp32", "bf16"], default="fp32", help="mHC pre projection dtype when --fast-mhc is enabled")
     ap.add_argument("--text-encoder", type=Path, default=COMP / "qwen35_27b_streaming_62l")
     ap.add_argument("--turbo-vae", type=Path, default=COMP / "turbo_vae")
     ap.add_argument("--wan-vae", type=Path, default=COMP / "vae" / "Wan2.2_VAE.pth")
@@ -389,6 +429,8 @@ def main() -> None:
         sparse_keep_frac=sparse_frac,
         chunk_tokens=args.chunk_tokens,
         mlx_cache_limit_gib=args.cache_limit_gib,
+        fast_mhc=args.fast_mhc,
+        mhc_proj_dtype=args.mhc_proj_dtype,
     )
     try:
         t_den = time.perf_counter()
@@ -400,6 +442,8 @@ def main() -> None:
             audio_len=A,
             steps=steps,
             sampler=args.sampler,
+            audio_sampler=args.audio_sampler,
+            unipc_schedule=args.unipc_schedule,
             lora_first_step=args.lora_first_step,
         )
         denoise_s = time.perf_counter() - t_den
@@ -430,7 +474,10 @@ def main() -> None:
                 str(args.save_latents),
             )
 
-    frames_list, vid_dec_s = decode_videos_turbo_vaed_mlx([mx.array(v) for v in v_nps], args.turbo_vae, args.fps)
+    if args.vae_decoder == "wan22":
+        frames_list, vid_dec_s = decode_videos_wan22_mlx([mx.array(v) for v in v_nps], args.wan_vae, args.fps)
+    else:
+        frames_list, vid_dec_s = decode_videos_turbo_vaed_mlx([mx.array(v) for v in v_nps], args.turbo_vae, args.fps)
     waveforms, aud_dec_s = decode_audios_ear_vae_mlx([mx.array(a) for a in a_nps], args.ear_vae_weights, args.audio_stats)
 
     outputs_meta: list[dict] = []
@@ -468,6 +515,11 @@ def main() -> None:
         "grid": list(grid),
         "audio_len": A,
         "sampler": args.sampler,
+        "audio_sampler": args.sampler if args.audio_sampler == "same" else args.audio_sampler,
+        "unipc_schedule": args.unipc_schedule,
+        "vae_decoder": args.vae_decoder,
+        "fast_mhc": args.fast_mhc,
+        "mhc_proj_dtype": args.mhc_proj_dtype,
         "steps": steps,
         "lora": str(lora_path) if lora_path else None,
         "lora_first_step": args.lora_first_step,

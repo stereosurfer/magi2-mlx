@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "magi2-mlx"
-version = "0.4.0"
-description = "Pure-MLX (zero PyTorch) Apple Silicon inference for MAGI-2 482B NVFP4 (zero-wait F_NOCACHE streaming, 6-step DMD2, 8-step No-LoRA UniPC2, EAR_VAE, T2V/I2V/R2V) and MAGI-2 Preview 114B."
+version = "0.5.0"
+description = "Pure-MLX (zero PyTorch) Apple Silicon inference for MAGI-2 482B NVFP4 (full Wan2.2_VAE, fused Metal mHC, frame-aligned Sparse30, BT.709 colr, decoupled audio sampler, zero-wait F_NOCACHE streaming) and MAGI-2 Preview 114B."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

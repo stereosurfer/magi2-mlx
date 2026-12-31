@@ -193,3 +193,42 @@ Because MAGI-2 Preview carries a **`66.9 GiB` NVFP4 114B MoE weight footprint**,
 | SSD Streamed / Throughput | — | Resident | `1,502 GiB` @ `13.25 GiB/s` | `2,003 GiB` @ `13.19 GiB/s` |
 | Peak MLX Memory | **`~8.6 GiB`** | `70.37 GiB` | **`36.99 GiB`** | **`36.90 GiB`** |
 | Audio (`RMS` / `peak` / `0–4 kHz`) | `32 kHz` `-17.87 dB` / `0.809` / `99.11%` | `44.1 kHz` `-31.0 dB` / `0.170` / `98.89%` | `44.1 kHz` `-21.95 dB` / `0.620` / `99.69%` | **`44.1 kHz` `-19.96 dB` / `0.717` / `99.76%`** |
+
+---
+
+## 9. `v0.5.0`: Pure-MLX `Wan2.2_VAE`, Fused Metal mHC, 16:9 Seam Fix & Close-Up H3 Showdown (2026-12-31 → 2027-01-01)
+
+### A. Full Pure-MLX `Wan2.2_VAE` vs `TurboVAED` (Identical Saved Latent, FP32)
+| Decoder | Strict Load | Decode Time | Peak Mem | Full-Frame Lap | Face Lap | Hand/Flower Lap | Cross PSNR / SSIM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `TurboVAED` | `80/80` | `12.40 s` | `11.39 GiB` | `124.31` | `380.37` | baseline | `—` |
+| **`Wan2.2_VAE` (default)** | **`110/110`** | `40.27 s` (`+27.9 s`) | `25.83 GiB` | **`179.90` (`1.447×`)** | **`705.01` (`1.854×`)** | **`1.283×`** | `35.34 dB` / `0.97685` |
+
+### B. Fused Metal mHC Micro-Benchmarks (`layer_02`, `S = 31,948`)
+| Kernel | Unfused / Baseline | Fused Metal / Compiled | Speedup / Parity |
+| --- | ---: | ---: | --- |
+| `mhc_post_metal` (`bf16`) | unfused `mhc_post_mlx` | **`6.70–7.16 ms`** (`493.3 GB/s`) | **`9.25×`** |
+| `mhc_mix4_metal` (`bf16`) | unfused weighted sum | **`3.97–5.07 ms`** | **`6.59×`** (bit-exact `rel_l2 = 0.0`) |
+| `sinkhorn20_compiled` | 20× eager iterations | **`1.11–1.17 ms`** | 1 compiled launch |
+| `mhc_pre_metal` (`fp32`, `t_chunk=4096`) | `111.96 ms` | **`40.14 ms`** | **`2.79×`** |
+| `mhc_pre_metal` (`bf16`, `t_chunk=2048`) | `111.96 ms` | **`25.21 ms`** | **`4.44×`** |
+| MoE `fp32` scatter-add | 64× `argsort` per layer | in-place `.at[tok_ids].add` | **`-102.8 ms/layer`** (`cos = 1.00000002`) |
+
+### C. 16:9 `896×512` Sparse Attention Seam Fix (Unaligned `q_tile=4096` → Frame-Aligned + Self-Block Pin)
+| Latent Seam Coordinate | Metric | Before (`q_tile=4096` unaligned) | After (frame-aligned + self-pin) |
+| --- | --- | ---: | ---: |
+| `t=9, h=4, w=32` (`4×4096 = 16,384`, visible `f35–f37` `y ≈ 64` tear) | `td_left_mean` / `h_above_left` | `0.5258` / `0.7175` | **`0.4228` / `0.5446`** |
+| `t=9, h=4, w=32` | `w_disc` (`ratio vs t-1`) | `0.7076` (`1.534×`) | **`0.4470` (`0.902×`)** |
+| `t=6, h=27, w=24` (`3×4096 = 12,288`, hidden seam) | `td_left` vs `td_right` | `0.3476` vs `0.6612` | **`0.4486` vs `0.4529`** |
+| `t=6, h=27, w=24` | `w_disc` (`ratio vs t-1`) | `0.8612` (`1.365×`) | **`0.5526` (`0.798×`)** |
+
+### D. 16:9 Large-Face Close-Up 3-Way Comparison (`seed = 2027`, `BT.709 tv`)
+| Metric (`896×512` unified grid unless noted) | **MAGI-2 482B `540p`*** | **MiniMax H3 `512p`** | **MiniMax H3 `768p`** |
+| --- | ---: | ---: | ---: |
+| Wall Time / FPS / Frames | `766.53 s` (`12m47s`) / `12.5 fps` (`65 f`) | **`130 s` (`2m10s`)** / **`24 fps`** (`124 f`) | `338 s` (`5m38s`) / **`24 fps`** (`124 f`) |
+| `f0` Full / 3-Face PSNR vs Ref | **`32.86 / 31.08 dB`** | `28.19 / 27.03 dB` | `30.25 / 29.13 dB` |
+| Color Bias `R−B` (`f0` / mid) | **`−0.01 / +0.98`** | `+1.89 / +2.26` | `+1.24 / +2.58` |
+| `t1+` 3-Face Sharpness (Lap) | **`775.7`** (`2.60×` / `1.89×`) | `298.5` | `409.7` (native `173.0`) |
+| `d2` Flicker / `clip%` / Audio RMS | `6.994` / `0.444%` / `-44.07 dB` | **`5.449`** / **`0.278%`** / `-48.02 dB` | `5.948` / `0.336%` / `-54.61 dB` |
+
+> *`*` Measured on our internal StereoSurfer acceleration branch (not yet open-sourced). Public `v0.5.0` ships full `Wan2.2_VAE`, frame-aligned self-block-pinned `Sparse30`, fused Metal mHC (`--fast-mhc`), `fp32` scatter-add MoE, `BT.709 colr`, and decoupled `--audio-sampler`.*
